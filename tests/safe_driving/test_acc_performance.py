@@ -2120,5 +2120,187 @@ class TestAllRedScenarioScoresZero(unittest.TestCase):
         self.assertTrue(np.isnan(score_dict["CPLA"]))
 
 
+class TestFullAvoidanceScoring(TestMatrixScoring):
+    """Car-to-Car / Car-to-Motorcyclist rows with a PASS/FAIL "Full avoidance"
+    cell: PASS is Green whatever the v_reduction, FAIL is Orange above 15 km/h
+    and Red otherwise. Blank, "-" or a missing column keep the v_reduction-only
+    logic, and Car-to-VRU rows ignore the cell."""
+
+    def _build_acc_verification_df(self, scenario_row: dict) -> pd.DataFrame:
+        df = super()._build_acc_verification_df(scenario_row)
+        df.insert(4, "Full avoidance", "")
+        df.loc[7, "Full avoidance"] = "Full avoidance"
+        df.loc[8, "Full avoidance"] = scenario_row.get("Full avoidance", "")
+        return df
+
+    # Cut-out 70/50: green bar 48 km/h, so 47.6 is Orange on v_reduction alone.
+    CUT_OUT_ROW = {
+        "Scenario": "CCR cut-out",
+        "VUT speed": "70 km/h",
+        "Target speed": "50 km/h",
+        "OEM Prediction": "Orange",
+        "Value": 47.6,
+    }
+
+    def test_pass_scores_green_below_the_v_reduction_bar(self):
+        possible_score, _ = self._expected_possible_scores("CCR cut-out")
+        self._assert_row_score(
+            {**self.CUT_OUT_ROW, "Full avoidance": "PASS"}, possible_score, "Green"
+        )
+
+    def test_pass_scores_green_without_a_value(self):
+        possible_score, _ = self._expected_possible_scores("CCRs straight")
+        self._assert_row_score(
+            {
+                "Scenario": "CCRs straight",
+                "VUT speed": "120 km/h",
+                "OEM Prediction": "Orange",
+                "Value": "",
+                "Full avoidance": "PASS",
+            },
+            possible_score,
+            "Green",
+        )
+
+    def test_fail_caps_at_orange_above_the_green_bar(self):
+        """v_reduction 89 clears the 88 bar, but the VUT did not avoid."""
+        _, half_score = self._expected_possible_scores("CCRs straight")
+        self._assert_row_score(
+            {
+                "Scenario": "CCRs straight",
+                "VUT speed": "90 km/h",
+                "OEM Prediction": "Green",
+                "Value": 89,
+                "Full avoidance": "FAIL",
+            },
+            half_score,
+            "Orange",
+        )
+
+    def test_fail_at_15_or_below_scores_red(self):
+        self._assert_row_score(
+            {
+                "Scenario": "CMRs curved",
+                "VUT speed": "90 km/h",
+                "OEM Prediction": "Orange",
+                "Value": 15,
+                "Full avoidance": "FAIL",
+            },
+            0.0,
+            "Red",
+        )
+
+    def test_fail_without_a_value_scores_red(self):
+        self._assert_row_score(
+            {**self.CUT_OUT_ROW, "Value": "", "Full avoidance": "FAIL"}, 0.0, "Red"
+        )
+
+    def test_value_other_than_pass_or_fail_scores_fail_with_a_warning(self):
+        _, half_score = self._expected_possible_scores("CCR cut-out")
+        for cell in ("True", "N/A", "PAS"):
+            with self.subTest(cell=cell):
+                with self.assertLogs(
+                    "euroncap_rating_2026.safe_driving.acc_performance",
+                    level="WARNING",
+                ) as captured:
+                    self._assert_row_score(
+                        {**self.CUT_OUT_ROW, "Full avoidance": cell},
+                        half_score,
+                        "Orange",
+                    )
+                self.assertTrue(
+                    any("neither PASS nor FAIL" in m for m in captured.output)
+                )
+
+    def test_pass_and_fail_do_not_warn(self):
+        for cell in ("PASS", "fail ", "FAIL"):
+            with self.subTest(cell=cell):
+                with self.assertNoLogs(
+                    "euroncap_rating_2026.safe_driving.acc_performance",
+                    level="WARNING",
+                ):
+                    acc_performance.get_full_avoidance_state(
+                        pd.Series({"Full avoidance": cell}), "CCR cut-out"
+                    )
+
+    def test_blank_or_dash_keeps_the_v_reduction_logic(self):
+        _, half_score = self._expected_possible_scores("CCR cut-out")
+        for cell in ("", "-"):
+            with self.subTest(cell=cell):
+                self._assert_row_score(
+                    {**self.CUT_OUT_ROW, "Full avoidance": cell}, half_score, "Orange"
+                )
+
+    def test_blank_cell_and_value_inherit_the_prediction(self):
+        _, half_score = self._expected_possible_scores("CCR cut-out")
+        self._assert_row_score(
+            {**self.CUT_OUT_ROW, "Value": np.nan, "Full avoidance": ""},
+            half_score,
+            "Orange",
+        )
+
+    def test_vru_rows_ignore_the_cell(self):
+        _, half_score = self._expected_possible_scores("CBLA")
+        self._assert_row_score(
+            {
+                "Scenario": "CBLA",
+                "VUT speed": "60 km/h",
+                "Target speed": "20 km/h",
+                "OEM Prediction": "Green",
+                "Value": 20,
+                "Full avoidance": "PASS",
+            },
+            half_score,
+            "Orange",
+        )
+
+    def test_red_prediction_scores_zero_despite_pass(self):
+        self._assert_row_score(
+            {**self.CUT_OUT_ROW, "OEM Prediction": "Red", "Full avoidance": "PASS"},
+            0.0,
+            "Red",
+        )
+
+    def test_preprocess_adds_the_column(self):
+        """Blank for Car-to-Car / Car-to-Motorcyclist rows, "-" for Car-to-VRU."""
+        points = {
+            name: ca_matrix_processing.TestPoint(
+                row=0,
+                col=0,
+                color=common.PredictionColor.GREEN,
+                test_range=ca_matrix_processing.TestRange.STANDARD,
+                attributes={"VUT speed": "60 km/h", "Target speed": "20 km/h"},
+            )
+            for name in ("CCRm", "CBLA")
+        }
+        dfs = {
+            "VA - ACC pred.": pd.DataFrame({"stub": [1]}),
+            "Input parameters": pd.DataFrame(
+                {
+                    "Category": ["Auto-resume"],
+                    "Input parameter": ["Type of system"],
+                    "Value": ["Automatic resume"],
+                }
+            ),
+        }
+        with patch.object(
+            acc_performance.matrix_processing,
+            "get_test_matrix",
+            side_effect=lambda _df, name, *a, **k: (
+                [points[name]] if name in points else []
+            ),
+        ):
+            _, verification_df, _ = acc_performance.preprocess(dfs)
+
+        rows = verification_df.set_index("Scenario")
+        self.assertTrue(pd.isna(rows.loc["CCRm", "Full avoidance"]))
+        self.assertEqual(rows.loc["CBLA", "Full avoidance"], "-")
+        columns = list(verification_df.columns)
+        self.assertEqual(columns[-1], "Value")
+        self.assertLess(
+            columns.index("Full avoidance"), columns.index("Expected value")
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

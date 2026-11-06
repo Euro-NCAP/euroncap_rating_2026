@@ -3091,5 +3091,30 @@ class TestMandatoryNoiseVariables(unittest.TestCase):
         )
 
 
+class TestClassifyGeneralRequirement(unittest.TestCase):
+    IMPAIRMENT = (
+        "Speed activation condition for the impairment driver states, when the "
+        "vehicle is moving forward at a speed of at least 50 km/h"
+    )
+    DISTRACTION = (
+        "Speed activation condition for the distraction, microsleep, sleep and "
+        "unresponsive driver states"
+    )
+
+    def _classify(self, requirement, value):
+        return driver_monitoring.classify_general_requirement(
+            {"Scenario": requirement, "Value": value}
+        )
+
+    def test_na_on_impairment_speed_activation_is_a_pass(self):
+        self.assertEqual(self._classify(self.IMPAIRMENT, "N/A"), "pass")
+
+    def test_impairment_speed_activation_fail_is_a_fail(self):
+        self.assertEqual(self._classify(self.IMPAIRMENT, "FAIL"), "fail")
+
+    def test_na_on_distraction_speed_activation_is_blank(self):
+        self.assertEqual(self._classify(self.DISTRACTION, "N/A"), "blank")
+
+
 if __name__ == "__main__":
     unittest.main()

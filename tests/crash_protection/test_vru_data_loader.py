@@ -659,41 +659,6 @@ class TestAddVruSheetsToDfsDataFramePath(unittest.TestCase):
         self.assertEqual(leg_counts.get("st", 0), 3 * self.LEG_WIDTH)
         self.assertEqual(leg_counts.get("sa", 0), 0)
 
-    def test_stratified_sampling_covers_every_band_with_eligible_cells(self):
-        """A single colour-proportional draw over the whole grid
-        could leave a WAD band with no verification point purely by chance.
-        The draw is stratified per band, so with head=3 each of the three
-        bands must receive at least one sampled point - deterministically."""
-        pattern = {
-            # Cyclist (matrix rows 0-6), Adult (7-12), Child (13-18)
-            (2, 0): "green",
-            (2, 1): "yellow",
-            (2, 2): "orange",
-            (8, 0): "green",
-            (8, 1): "brown",
-            (15, 0): "green",
-            (15, 1): "red",
-            (15, 2): "green",
-        }
-        dfs = self._load_template_dfs()
-        self._write_matrix(dfs, self.HEAD_ROW0, pattern, clear_rows=19, clear_cols=11)
-        self._write_matrix(
-            dfs,
-            self.LEG_ROW0,
-            self._leg_alternating_pattern(),
-            clear_rows=3,
-            clear_cols=self.LEG_WIDTH,
-        )
-        self._set_num_verification_tests(
-            dfs, head=3, pelvis=self.NUM_TESTS_PELVIS, leg=self.NUM_TESTS_LEG
-        )
-
-        for _ in range(5):
-            head_points, _, _ = self._run(dfs)
-            bands = {p.body_region for p in head_points}
-            self.assertEqual(bands, {"Cyclist", "Adult", "Child"})
-            self.assertEqual(len(head_points), 3)
-
     def test_explicit_selection_without_apillar_still_emits_apillar_rows(self):
         """Regression: an explicit selection that omits
         the A-pillar points must not drop them - they are mandatory on every

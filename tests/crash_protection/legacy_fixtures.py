@@ -11,7 +11,9 @@ modifier" row instead of "Non-Use position", no "Rear (third row)" block,
 a single "Torso angle (rear)" input parameter, the Farside red-line
 parameter without its trailing " ?" and a single Static-Front "Front"
 score row. make_pre_static_front_split_cp_workbook is the later revision
-that had the Rear Impact v1.3 layout but still the single "Front" row.
+that had the Rear Impact v1.3 layout but still the single "Front" row, and
+make_pre_las_v15_cp_workbook the one just before the Rear Impact LAS v1.5
+pass/fail rows. Every older layout also lacks those rows.
 Rows are located by label so the fixture keeps tracking the packaged
 template."""
 
@@ -64,10 +66,39 @@ def _fold_static_front(wb, inspection=None):
             ws.cell(row=driver_row, column=col["Inspection [%]"]).value = inspection
 
 
-def make_pre_static_front_split_cp_workbook(pristine_path: str, inspection=None):
-    """The packaged cp template with only the Static-Front score rows folded
-    back into one "Front" row, *inspection* on its Body region scores row."""
+def _drop_las_v15_rows(wb):
+    """Remove the Rear Impact LAS v1.5 rows: the seat-less Static-Front head
+    restraint structure row (its "Static-Front" label goes back onto the
+    Driver row) and each rear row's "Effective height < 50 mm from
+    interior"."""
+    ws = wb["CP - Rear Whiplash"]
+    col = _header(ws)
+    structure_row = _find_row(
+        ws, col["Criteria"], "Head restraint structure assessment"
+    )
+    assert ws.cell(row=structure_row, column=col["Loadcase"]).value == "Static-Front"
+    _delete_rows(ws, structure_row, 1)
+    assert ws.cell(row=structure_row, column=col["Seat position"]).value == "Driver"
+    ws.cell(row=structure_row, column=col["Loadcase"]).value = "Static-Front"
+    for _ in range(2):
+        row = _find_row(ws, col["Criteria"], "Effective height < 50 mm from interior")
+        _delete_rows(ws, row, 1)
+    ws.data_validations.dataValidation = [
+        dv for dv in ws.data_validations.dataValidation if dv.formula1 != '"PASS,FAIL"'
+    ]
+
+
+def make_pre_las_v15_cp_workbook(pristine_path: str):
+    """The packaged cp template without the Rear Impact LAS v1.5 rows."""
     wb = openpyxl.load_workbook(pristine_path)
+    _drop_las_v15_rows(wb)
+    return wb
+
+
+def make_pre_static_front_split_cp_workbook(pristine_path: str, inspection=None):
+    """The packaged cp template with the Static-Front score rows folded
+    back into one "Front" row, *inspection* on its Body region scores row."""
+    wb = make_pre_las_v15_cp_workbook(pristine_path)
     _fold_static_front(wb, inspection)
     return wb
 
@@ -75,7 +106,7 @@ def make_pre_static_front_split_cp_workbook(pristine_path: str, inspection=None)
 def make_legacy_cp_workbook(pristine_path: str):
     """The packaged cp template rewritten into the previous revision's layout,
     stamped with a Version sheet of that revision."""
-    wb = openpyxl.load_workbook(pristine_path)
+    wb = make_pre_las_v15_cp_workbook(pristine_path)
 
     ws = wb["Input parameters"]
     col = _header(ws)

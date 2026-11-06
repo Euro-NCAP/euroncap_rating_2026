@@ -750,6 +750,14 @@ def compute_robustness_layer_score(robustness_layers_df, loadcase_key, subtest_n
     if total_robustness_score is None:
         total_robustness_score = 0.0
 
+    # Blank robustness column: no layer to score. It counts as 0 and is shown as "-".
+    if number_of_applicable_robustness_layers == 0:
+        logger.warning(
+            f"No applicable robustness layer for {loadcase_key} ({subtest_name}): "
+            f"its robustness column is blank. Robustness score not calculated."
+        )
+        return robustness_layer.RobustnessLayerScore(0.0, 0.0, not_calculated=True)
+
     logger.debug(
         f"total_robustness_score: {total_robustness_score}, number_of_applicable_robustness_layers: {number_of_applicable_robustness_layers}"
     )
@@ -828,10 +836,18 @@ def meets_half_total(score, total_score):
     return round_half_up(score, 6) >= round_half_up(0.5 * total_score, 6)
 
 
+def _extended_point_score(test_name, tp):
+    # LDC §5.3.2: in the ELK overtaking extended range an orange (BSM) cell
+    # earns 0.5 point, not the 1.0 every other non-red extended cell earns.
+    if test_name in _ELK_OV_TESTS and tp.color == common.PredictionColor.ORANGE:
+        return 0.5
+    return tp.predicted_score
+
+
 def compute_predicted_score(test_name, test_points):
 
     extended_score_sum = sum(
-        tp.predicted_score
+        _extended_point_score(test_name, tp)
         for tp in test_points
         if tp.test_range == matrix_processing.TestRange.EXTENDED
     )
@@ -1738,6 +1754,7 @@ class LoadcaseScore:
     n_applicable: float = 0.0
     claimed_layers: set = None
     robustness_score_per_layer: float = 0.0
+    robustness_not_calculated: bool = False
 
 
 def _set_stage_subelement_scores_to_zero(
@@ -2033,6 +2050,7 @@ def compute_loadcase_score(
         n_applicable=robustness_layer_score.n_applicable,
         claimed_layers=robustness_layer_score.claimed_layers,
         robustness_score_per_layer=robustness_layer_score.tested_score,
+        robustness_not_calculated=robustness_layer_score.not_calculated,
     )
 
 
@@ -2161,14 +2179,18 @@ def compute_lsc_loadcase_score(
                 computed_color_dict,
             )
         test_points, computed_info_dict = list(all_test_points), {}
-        # There are no verification rows to write a Colour back into, so
-        # the computed colors must not reach the caller's write-back.
-        write_back_colors = False
     else:
         test_points, computed_info_dict = read_test_points(
             test_points_df_dict[loadcase_name], preserve_none=True
         )
-        write_back_colors = True
+        # Cells with no verification row (grey, red and Corner Cases are
+        # never selected) were not verified, so their OEM prediction stands,
+        # as in the branch above. They have no Value and go through the
+        # prediction branch below.
+        on_sheet = {(tp.row, tp.col) for tp in test_points}
+        test_points = test_points + [
+            tp for tp in all_test_points or [] if (tp.row, tp.col) not in on_sheet
+        ]
 
     color_score_map = data_model.LSC_COLOR_RANK
 
@@ -2298,7 +2320,8 @@ def compute_lsc_loadcase_score(
             robustness_layer_score=0.0,
             total_score=lsc_final_score,
         ),
-        computed_color_dict if write_back_colors else {},
+        # Only cells with a verification row have a Colour to write back.
+        {k: v for k, v in computed_color_dict.items() if k in computed_info_dict},
     )
 
 
@@ -2780,6 +2803,9 @@ def compute_stage_score(dfs, stage_info, loadcase_score_dict):
             loadcase_score_dict[stage_element][stage_subelement][
                 score_test_name
             ].robustness_layer_score += loadcase_score.robustness_layer_score
+            loadcase_score_dict[stage_element][stage_subelement][
+                score_test_name
+            ].robustness_not_calculated |= loadcase_score.robustness_not_calculated
             logger.debug(
                 f"Updated score: {loadcase_score_dict[stage_element][stage_subelement][score_test_name]}"
             )

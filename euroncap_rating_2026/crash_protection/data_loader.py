@@ -26,6 +26,11 @@ from typing import Dict, List, Tuple
 
 logger = logging.getLogger(__name__)
 
+# Child dummies: excluded from the adult points that test penalties
+# ('Test Scores' 'Inspection [%]') are a percentage of (Frontal Impact
+# §4.3.2, Side Impact §4.2.2).
+CHILD_DUMMIES = ("Q6", "Q10", "Q6-Side", "Q10-Side")
+
 # Mapping of sheet names to stage subelements
 SHEET_MAPPING = {
     "CP - Frontal Offset": "Offset",
@@ -283,7 +288,9 @@ def _static_rear_max_score(load_case_name, seat_name, sheet_max_score, has_third
     return sheet_max_score
 
 
-def compute_static_rear_geometry_score(body_region):
+def compute_static_rear_geometry_score(
+    body_region, effective_height_near_interior=None
+):
     """Static-Rear seat geometry on the 0-100 scale, built up as the Rear
     Impact protocol's points ladder (§3.1.3 / §3.1.4) instead of the min over
     the criteria: both effective heights met -> 50 (0.375 of the row's 0.75
@@ -291,8 +298,11 @@ def compute_static_rear_geometry_score(body_region):
     worst-case (lowest and most rearward) backset -> +50/3 (0.125). Each step
     counts only when the one before it is met. A criterion passes when it is
     not red (score above 0), so an effective height of exactly 720 / 770 mm
-    passes; a missing score does not pass. Stays None only when the body
-    region has no criteria at all (a blank criterion scores 0)."""
+    passes; a missing score does not pass. The effective-height step is
+    also met by option b) (§3.1.3.2): *effective_height_near_interior* is
+    True ("Effective height < 50 mm from interior" PASS); blank or FAIL
+    leaves it to the two heights. Stays None only when the body region has
+    no criteria at all (a blank criterion scores 0)."""
     scores = {criteria.name: criteria.score for criteria in body_region._criteria}
     if all(score is None for score in scores.values()):
         body_region.bodyregion_score = None
@@ -303,7 +313,9 @@ def compute_static_rear_geometry_score(body_region):
         return score is not None and score > 0
 
     geometry = 0.0
-    if passed("Effective height - Lowest") and passed("Effective height - Highest"):
+    if (
+        passed("Effective height - Lowest") and passed("Effective height - Highest")
+    ) or effective_height_near_interior is True:
         geometry = 50.0
         if passed("Backset - Mid"):
             geometry += 100 / 3
@@ -333,6 +345,29 @@ def compute_static_rear_score(body_region, non_use_position):
         score += _STATIC_REAR_NON_USE_SHARE * max_score
     body_region.score = round_half_up(score, 5)
     return body_region.score
+
+
+_FARSIDE_ZONE_RANK = {"green": 0, "yellow": 1, "orange": 2, "red": 3, "capping": 4}
+_FARSIDE_ROBUSTNESS_REWARD_COLORS = {"green", "yellow", "orange"}
+
+
+def farside_robustness_passes(main_color, robustness_color, countermeasure) -> bool:
+    """
+    Farside robustness excursion criterion (Side Impact protocol 3.5.4).
+
+    A robustness load case passes when its colour is equal to, or at most one
+    zone worse than, the main load case of the same pulse and is not red.
+    A red (or capping) main load case earns no robustness reward, and without
+    a far side countermeasure only a green main load case does.
+    """
+    if (
+        main_color not in _FARSIDE_ROBUSTNESS_REWARD_COLORS
+        or robustness_color not in _FARSIDE_ROBUSTNESS_REWARD_COLORS
+    ):
+        return False
+    if not countermeasure and main_color != "green":
+        return False
+    return _FARSIDE_ZONE_RANK[robustness_color] <= _FARSIDE_ZONE_RANK[main_color] + 1
 
 
 def apply_farside_capping_rule(farside_load_cases, farside_loadcase_color_dict=None):
@@ -521,6 +556,7 @@ def load_data(dfs):
 
     farside_loadcase_color_dict = {}
     farside_loadcase_score_dict = {}
+    farside_countermeasure = False
     farside_pole32_all_values_below_lpl = False
 
     # Process each sheet in the Excel file
@@ -606,6 +642,7 @@ def load_data(dfs):
                             last_loadcase_key = "Pole"
                         farside_loadcase_color_dict[last_loadcase_key] = cc.color
                         farside_loadcase_score_dict[last_loadcase] = cc.score
+                        farside_countermeasure = cc.countermeasure
                         logger.debug(f"ColorCriteria created: {cc}")
                 else:
                     # .get: the main test's color is absent when the Farside
@@ -623,31 +660,10 @@ def load_data(dfs):
                         )
                         virtual_score = None
                         result = None
-                        if main_test_color == robustness_test_color or (
-                            (
-                                main_test_color == "green"
-                                and robustness_test_color == "yellow"
-                            )
-                            or (
-                                main_test_color == "yellow"
-                                and robustness_test_color == "green"
-                            )
-                            or (
-                                main_test_color == "yellow"
-                                and robustness_test_color == "orange"
-                            )
-                            or (
-                                main_test_color == "orange"
-                                and robustness_test_color == "yellow"
-                            )
-                            or (
-                                main_test_color == "orange"
-                                and robustness_test_color == "red"
-                            )
-                            or (
-                                main_test_color == "red"
-                                and robustness_test_color == "orange"
-                            )
+                        if farside_robustness_passes(
+                            main_test_color,
+                            robustness_test_color,
+                            farside_countermeasure,
                         ):
                             result = "PASS"
                             virtual_score = 100.0
@@ -838,6 +854,13 @@ def load_data(dfs):
                                             body_region.compute_bodyregion_score()
                                         )
                                         body_region.compute_score()
+                                        if load_case.head_restraint_structure is False:
+                                            # Structure FAIL: 0 points for the
+                                            # whole geometric assessment, both
+                                            # front seats (§3.1.1.2).
+                                            body_region.set_bodyregion_score(0.0)
+                                            body_region.score = 0.0
+                                            bodyregion_score = 0.0
 
                                         computed_score = body_region.get_score()
                                     elif (
@@ -848,7 +871,10 @@ def load_data(dfs):
                                     ):
                                         body_region.set_max_score(max_score)
                                         body_region.set_inspection(inspection)
-                                        compute_static_rear_geometry_score(body_region)
+                                        compute_static_rear_geometry_score(
+                                            body_region,
+                                            dummy.effective_height_near_interior,
+                                        )
                                         bodyregion_score = (
                                             body_region.get_bodyregion_score()
                                         )
@@ -1360,6 +1386,7 @@ def get_score(sheet_dict, test_score_inspection):
 
         total_score = 0.0
         total_max_score = 0.0
+        adult_max_score = 0.0
         for load_case in load_cases:
             for seat in load_case.seats:
                 dummy = seat.dummy
@@ -1367,8 +1394,13 @@ def get_score(sheet_dict, test_score_inspection):
                 if dummy is not None and dummy_score is not None:
                     total_score += dummy_score
                     total_max_score += dummy.get_max_score()
+                # Template max score, whether or not the dummy has a score
+                dummy_max_score = dummy.get_max_score()
+                if dummy.name not in CHILD_DUMMIES and dummy_max_score is not None:
+                    adult_max_score += dummy_max_score
         logger.info(f"Total score {total_score} - Total max score {total_max_score}")
-        total_score = max(total_score - inspection_value * total_max_score / 100, 0.0)
+        # Test penalties are a percentage of the adult dummies' points
+        total_score = max(total_score - inspection_value * adult_max_score / 100, 0.0)
         logger.info(f"Total score {total_score} - Total max score {total_max_score}")
         mapped_value = SHEET_MAPPING[sheet_name]
         if mapped_value not in final_scores:

@@ -330,6 +330,8 @@ def check_general_requirements_rules(dfs, loadcase_score_dict, scenario_scores_d
 def get_updated_dfs(dfs, loadcase_score_dict):
     scenario_scores_df = dfs["Scenario Scores"]
     scenario_scores_df["Score"] = scenario_scores_df["Score"].astype(float)
+    # Robustness rows whose score could not be calculated: 0 in every total, "-" on the row.
+    not_calculated_indices = []
     for stage_element, subelements_dict in loadcase_score_dict.items():
         for stage_subelement, loadcases_dict in subelements_dict.items():
             for loadcase_key, loadcase_score in loadcases_dict.items():
@@ -368,6 +370,8 @@ def get_updated_dfs(dfs, loadcase_score_dict):
                 scenario_scores_df.loc[robustness_layer_indices, "Score"] = (
                     loadcase_score.robustness_layer_score
                 )
+                if loadcase_score.robustness_not_calculated:
+                    not_calculated_indices.extend(robustness_layer_indices)
 
     check_general_requirements_rules(dfs, loadcase_score_dict, scenario_scores_df)
 
@@ -474,6 +478,9 @@ def get_updated_dfs(dfs, loadcase_score_dict):
         lambda v: round_half_up(v, 3)
     )
     test_scores_df["Score"] = test_scores_df["Score"].map(lambda v: round_half_up(v, 3))
+    if not_calculated_indices:
+        scenario_scores_df["Score"] = scenario_scores_df["Score"].astype(object)
+        scenario_scores_df.loc[not_calculated_indices, "Score"] = "-"
 
     updated_dfs = {
         sheet_name: df for sheet_name, df in dfs.items() if "verif." in sheet_name

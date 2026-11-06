@@ -82,6 +82,10 @@ def update_loadcase(df, loadcase):
         if not pd.isna(row["Loadcase"]):
             last_load_case = row["Loadcase"]
             current_loadcase_id = get_current_loadcase_id(df, index)
+            # A load case can open with a seat-less row (the Static-Front
+            # head restraint structure assessment): the names above belong to
+            # the previous load case and must not carry over.
+            last_seat_name = last_dummy_name = last_body_region = None
         if not pd.isna(row["Seat position"]):
             last_seat_name = row["Seat position"]
         if not pd.isna(row["Dummy"]):
@@ -90,6 +94,8 @@ def update_loadcase(df, loadcase):
             last_body_region = row["Body region"]
         if "Test point" in df.columns and not pd.isna(row["Test point"]):
             last_test_point = row["Test point"]
+        if last_seat_name is None:
+            continue
         valid_loadcase_ids = {loadcase.id}
         if hasattr(loadcase, "raw_seats") and len(loadcase.raw_seats) > 0:
             valid_loadcase_ids.add(
@@ -216,6 +222,10 @@ def update_dummy_scores(df, loadcase):
         if not pd.isna(row["Loadcase"]):
             last_load_case = row["Loadcase"]
             current_loadcase_id = get_current_loadcase_id(df, index)
+            # A load case can open with a seat-less row (the Static-Front
+            # head restraint structure assessment): the names above belong to
+            # the previous load case and must not carry over.
+            last_seat_name = last_dummy_name = last_body_region = None
         if not pd.isna(row["Seat position"]):
             last_seat_name = row["Seat position"]
         if not pd.isna(row["Dummy"]):
@@ -262,6 +272,10 @@ def update_bodyregion(df, loadcase):
         if not pd.isna(row["Loadcase"]):
             last_load_case = row["Loadcase"]
             current_loadcase_id = get_current_loadcase_id(df, index)
+            # A load case can open with a seat-less row (the Static-Front
+            # head restraint structure assessment): the names above belong to
+            # the previous load case and must not carry over.
+            last_seat_name = last_dummy_name = last_body_region = None
         if not pd.isna(row["Seat position"]):
             last_seat_name = row["Seat position"]
         if not pd.isna(row["Dummy"]):

@@ -44,15 +44,22 @@ class RobustnessLayerScore:
     total_score: float
     n_applicable: float = 0.0
     claimed_layers: set = None
+    not_calculated: bool = False
 
     def __init__(
-        self, tested_score, constant_score, n_applicable=0.0, claimed_layers=None
+        self,
+        tested_score,
+        constant_score,
+        n_applicable=0.0,
+        claimed_layers=None,
+        not_calculated=False,
     ):
         self.tested_score = tested_score
         self.constant_score = constant_score
         self.total_score = tested_score + constant_score
         self.n_applicable = n_applicable
         self.claimed_layers = claimed_layers if claimed_layers is not None else set()
+        self.not_calculated = not_calculated
 
 
 ROBUSTNESS_LAYER_TO_VERIFICATION_CONDITION = {

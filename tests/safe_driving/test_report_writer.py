@@ -320,5 +320,54 @@ class TestNaValueRowsWhiteAndNoDropdown(_WriteReportTestBase):
         self.assertIsNone(self._dv_for_cell(ws, na_cell))
 
 
+class TestAccFullAvoidanceDropdown(_WriteReportTestBase):
+    """The "Full avoidance" matrix cell takes PASS/FAIL on Car-to-Car and
+    Car-to-Motorcyclist rows, and nothing on Car-to-VRU rows (fixed "-")."""
+
+    def _matrix_cells(self, ws, column_name):
+        """Scenario -> cell of `column_name`, below the interior header row."""
+        for header_row in range(2, ws.max_row + 1):
+            header = [cell.value for cell in ws[header_row]]
+            if "Test point" in header:
+                break
+        scenario_col = header.index("Scenario") + 1
+        col = header.index(column_name) + 1
+        return {
+            ws.cell(row, scenario_col).value: ws.cell(row, col)
+            for row in range(header_row + 1, ws.max_row + 1)
+        }
+
+    def test_dropdown_on_car_and_motorcyclist_rows_only(self):
+        df = pd.DataFrame(
+            [
+                {"Category": "Road features", "Scenario": "Curves"},
+                {"Category": "CCR", "Scenario": "CCR cut-out", "Full avoidance": None},
+                {
+                    "Category": "CMR",
+                    "Scenario": "CMRs straight",
+                    "Full avoidance": None,
+                },
+                {"Category": "VRU", "Scenario": "CPLA", "Full avoidance": "-"},
+            ]
+        )
+        df["Test point"] = ["", "(1, 1)", "(1, 2)", "(1, 3)"]
+        df["Expected value"] = ["", "v_reduction", "v_reduction", "v_reduction"]
+        df["Value"] = None
+        wb = self._write_report({"VA - ACC verif.": df})
+        ws = wb["VA - ACC verif."]
+
+        full_avoidance = self._matrix_cells(ws, "Full avoidance")
+        for scenario in ("CCR cut-out", "CMRs straight"):
+            dv = self._dv_for_cell(ws, full_avoidance[scenario])
+            self.assertIsNotNone(dv, scenario)
+            self.assertEqual(dv.formula1, '"PASS,FAIL"')
+            self.assertTrue(dv.allow_blank)
+        self.assertIsNone(self._dv_for_cell(ws, full_avoidance["CPLA"]))
+
+        # The numeric v_reduction Value cells keep no dropdown.
+        for cell in self._matrix_cells(ws, "Value").values():
+            self.assertIsNone(self._dv_for_cell(ws, cell), cell.coordinate)
+
+
 if __name__ == "__main__":
     unittest.main()

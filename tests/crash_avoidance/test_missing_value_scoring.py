@@ -360,6 +360,46 @@ class TestExtendedRangePredictedScore(unittest.TestCase):
         self.assertEqual(tp.predicted_score, 1.0)
 
 
+class TestElkOvertakingOrangeExtended(unittest.TestCase):
+    """LDC §5.3.2: an orange (BSM) extended cell in ELK OvU/OvI scores 0.5.
+
+    3 green + 1 orange extended cells: 3.5/4 = 87.5 % of the total, which
+    bands to 75 %; with orange at 1.0 it would be the full total.
+    """
+
+    def _points(self):
+        colors = [common.PredictionColor.GREEN] * 3 + [common.PredictionColor.ORANGE]
+        return [
+            matrix_processing.TestPoint(
+                row=0,
+                col=i,
+                color=color,
+                test_range=matrix_processing.TestRange.EXTENDED,
+            )
+            for i, color in enumerate(colors)
+        ]
+
+    def _extended_score(self, test_name):
+        _, extended_score = test_info.compute_predicted_score(test_name, self._points())
+        return extended_score
+
+    def test_ldc_elk_overtaking_orange_extended_scores_half(self):
+        total = data_model.TOTAL_SCORES["CC ELK OvU"]["Extended"]
+        self.assertAlmostEqual(self._extended_score("CC ELK OvU"), 0.75 * total)
+
+    def test_cm_elk_ovi_orange_extended_scores_half(self):
+        total = data_model.TOTAL_SCORES["CM ELK OvI"]["Extended"]
+        self.assertAlmostEqual(self._extended_score("CM ELK OvI"), 0.75 * total)
+
+    def test_fc_orange_extended_still_scores_one(self):
+        total = data_model.TOTAL_SCORES["CCFhos"]["Extended"]
+        self.assertAlmostEqual(self._extended_score("CCFhos"), total)
+
+    def test_elk_oncoming_orange_extended_still_scores_one(self):
+        total = data_model.TOTAL_SCORES["CC ELK On"]["Extended"]
+        self.assertAlmostEqual(self._extended_score("CC ELK On"), total)
+
+
 def _make_robustness_df(rows):
     """Build a minimal scenario DataFrame for _has_robustness_column_failures tests."""
     return pd.DataFrame(rows)

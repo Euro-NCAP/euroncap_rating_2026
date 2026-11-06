@@ -164,6 +164,40 @@ _STATIC_FRONT_PASSENGER_DUMMY_SCORE_ROW = common.AddedRow(
     revision=STATIC_FRONT_REVISION,
 )
 
+# Rear Impact Lab Assessment Sheet v1.5 added two pass/fail rows: the
+# seat-less Static-Front "Head restraint structure assessment" opening that
+# load case, and "Effective height < 50 mm from interior" in each Static-Rear
+# seat row. Files predating them lack the rows; blank means no effect. Each
+# identity column forward-fills on its own, so the Static-Front row inherits
+# the Rear-High seat/dummy/body region above it.
+REAR_IMPACT_LAS_V15_REVISION = "rear-impact-las-v1.5"
+HEAD_RESTRAINT_STRUCTURE = "Head restraint structure assessment"
+EFFECTIVE_HEIGHT_NEAR_INTERIOR = "Effective height < 50 mm from interior"
+_LAS_V15_REAR_WHIPLASH_ROWS = [
+    common.AddedRow(
+        identity=(
+            ("Loadcase", "Static-Front"),
+            ("Seat position", "Driver"),
+            ("Dummy", "BioRID-50"),
+            ("Body region", "Neck"),
+            ("Criteria", HEAD_RESTRAINT_STRUCTURE),
+        ),
+        revision=REAR_IMPACT_LAS_V15_REVISION,
+    )
+] + [
+    common.AddedRow(
+        identity=(
+            ("Loadcase", "Static-Rear"),
+            ("Seat position", seat),
+            ("Dummy", "HPM"),
+            ("Body region", "Neck"),
+            ("Criteria", EFFECTIVE_HEIGHT_NEAR_INTERIOR),
+        ),
+        revision=REAR_IMPACT_LAS_V15_REVISION,
+    )
+    for seat in (REAR_SEAT_SECOND_ROW, REAR_SEAT_THIRD_ROW)
+]
+
 SHEET_SCHEMAS = {
     "Input parameters": common.GreyCellSheetSchema(
         identity_columns=[
@@ -287,7 +321,8 @@ SHEET_SCHEMAS = {
         prediction_required_columns=[],
         applies_to_stage_elements=[("Rear Impact", "Whiplash")],
         legacy_row_migrations=[_REAR_SEAT_RENAME, _NON_USE_RENAME]
-        + _THIRD_ROW_CRITERIA_ROWS,
+        + _THIRD_ROW_CRITERIA_ROWS
+        + _LAS_V15_REAR_WHIPLASH_ROWS,
     ),
 }
 

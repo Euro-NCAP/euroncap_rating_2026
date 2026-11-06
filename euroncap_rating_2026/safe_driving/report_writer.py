@@ -704,7 +704,8 @@ def write_report(
                 if row in na_value_rows:
                     continue
                 # Driver monitoring General requirements that also accept N/A
-                # get their own PASS/FAIL/N/A dropdown.
+                # (and the removed ones old files still carry) get their own
+                # PASS/FAIL/N/A dropdown.
                 if (
                     ws.title == "DE - DM verif."
                     and scenario_col_idx is not None
@@ -712,8 +713,22 @@ def write_report(
                         ws.cell(row=row, column=scenario_col_idx).value or ""
                     ).strip()
                     in driver_monitoring.GENERAL_REQUIREMENTS_PASS_FAIL_NA
+                    + driver_monitoring.DROPPED_GENERAL_REQUIREMENTS
                 ):
                     pass_fail_na_cells.append(cell)
+                    continue
+                # The other General requirements keep their PASS/FAIL dropdown
+                # whatever they hold, so an N/A an old file carries can be
+                # corrected.
+                if (
+                    ws.title == "DE - DM verif."
+                    and scenario_col_idx is not None
+                    and str(
+                        ws.cell(row=row, column=scenario_col_idx).value or ""
+                    ).strip()
+                    in driver_monitoring.GENERAL_REQUIREMENTS_PASS_FAIL
+                ):
+                    validation_cells.append(cell)
                     continue
                 if isinstance(cell.value, str) and cell.value.strip().upper() in [
                     "PASS",
@@ -774,6 +789,28 @@ def write_report(
                 ws.add_data_validation(dv)
                 for cell in pass_fail_na_cells:
                     dv.add(cell)
+
+    # "VA - ACC verif." matrix: the "Full avoidance" column, named in the
+    # matrix's interior header row, takes PASS/FAIL on Car-to-Car and
+    # Car-to-Motorcyclist rows. Car-to-VRU rows hold a fixed "-" and get no
+    # dropdown. Sheets written before the column existed are skipped.
+    for ws in output_wb.worksheets:
+        if ws.title != "VA - ACC verif.":
+            continue
+        max_row, _ = get_populated_sheet_bounds(ws)
+        for header_row in range(2, max_row + 1):
+            header = [cell.value for cell in ws[header_row]]
+            if acc_performance.FULL_AVOIDANCE_COLUMN in header:
+                break
+        else:
+            continue
+        full_avoidance_col_idx = header.index(acc_performance.FULL_AVOIDANCE_COLUMN) + 1
+        dv = DataValidation(type="list", formula1='"PASS,FAIL"', allow_blank=True)
+        ws.add_data_validation(dv)
+        for row in range(header_row + 1, max_row + 1):
+            cell = ws.cell(row=row, column=full_avoidance_col_idx)
+            if str(cell.value).strip() != acc_performance.NOT_APPLICABLE_CELL:
+                dv.add(cell)
 
     for ws in output_wb.worksheets:
         headers = [cell.value for cell in ws[1]]

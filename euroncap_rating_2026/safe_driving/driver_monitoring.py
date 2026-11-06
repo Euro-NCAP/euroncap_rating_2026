@@ -70,10 +70,11 @@ def pick_random_yes_cells(yes_cells_dict, n):
     return {k: yes_cells_dict[k] for k in picked_keys}
 
 
-# Driver monitoring General requirements, one PASS/FAIL row each. The
-# non-functional-system information requirements also accept N/A, which
-# counts as a pass; the others reject it.
-GENERAL_REQUIREMENTS_PASS_FAIL = [
+# Driver monitoring General requirements, one PASS/FAIL row each, in sheet
+# order. The impairment speed activation requirement (labs usually cannot
+# trigger drowsiness) and the "inform of non functional system" requirements
+# also accept N/A, which counts as a pass; the others reject it.
+GENERAL_REQUIREMENTS = [
     "Default ON at the start of every journey",
     "Deactivation is not possible with a momentary single push on a button",
     "Detection sensitivity shall not be manually adjustable",
@@ -81,24 +82,36 @@ GENERAL_REQUIREMENTS_PASS_FAIL = [
     "Speed activation condition for the distraction, microsleep, sleep and unresponsive driver states",
     "Speed activation condition for the impairment driver states, when the vehicle is moving forward at a speed of at least 50 km/h",
     "Assisted Driving prerequisite (≥50% of Driving collaboration and ≥50% of Driver monitoring)",
-]
-GENERAL_REQUIREMENTS_PASS_FAIL_NA = [
+    "Visual information about non-functional system shown permanently or every [10] minutes",
     "Inform with visual and/or auditory cues of non functional system within 10 seconds after the driver obstructs the sensor by gripping the upper portion of the steering wheel",
     "Inform with visual and/or auditory cues of non functional system within 10 seconds after the driver wears a cap",
     "Inform with visual and/or auditory cues of non functional system within 10 seconds after the driver wears a hat",
     "Inform with visual and/or auditory cues of non functional system within 10 seconds after the driver wears dark sunglasses",
+]
+GENERAL_REQUIREMENTS_PASS_FAIL_NA = [
+    "Speed activation condition for the impairment driver states, when the vehicle is moving forward at a speed of at least 50 km/h",
+    "Inform with visual and/or auditory cues of non functional system within 10 seconds after the driver obstructs the sensor by gripping the upper portion of the steering wheel",
+    "Inform with visual and/or auditory cues of non functional system within 10 seconds after the driver wears a cap",
+    "Inform with visual and/or auditory cues of non functional system within 10 seconds after the driver wears a hat",
+    "Inform with visual and/or auditory cues of non functional system within 10 seconds after the driver wears dark sunglasses",
+]
+GENERAL_REQUIREMENTS_PASS_FAIL = [
+    requirement
+    for requirement in GENERAL_REQUIREMENTS
+    if requirement not in GENERAL_REQUIREMENTS_PASS_FAIL_NA
+]
+# Requirements removed from the protocol. Files preprocessed before the
+# removal still carry these rows; scoring ignores them.
+DROPPED_GENERAL_REQUIREMENTS = [
     "Inform with visual and/or auditory cues of non functional system within 10 seconds for a driver with long head hair fringe obscuring eyes",
     "Inform with visual and/or auditory cues of non functional system within 10 seconds for a driver with thick eyelash makeup",
-    "Visual information about non-functional system shown permanently or every [10] minutes",
 ]
 
 GENERAL_REQUIREMENT_CSV_STRING = (
     "Category;Scenario;temp1;temp2;temp3;temp4;temp5;temp6;Value\n"
     + "".join(
         f"{'General requirements' if idx == 0 else ''};{requirement};;;;;;;\n"
-        for idx, requirement in enumerate(
-            GENERAL_REQUIREMENTS_PASS_FAIL + GENERAL_REQUIREMENTS_PASS_FAIL_NA
-        )
+        for idx, requirement in enumerate(GENERAL_REQUIREMENTS)
     )
 )
 
@@ -1941,6 +1954,13 @@ def compute_score(dfs):
     )
     # Remove all rows where every value is NaN
     general_req_rows = general_req_rows.dropna(how="all")
+    if "Scenario" in general_req_rows.columns:
+        general_req_rows = general_req_rows[
+            ~general_req_rows["Scenario"]
+            .astype(str)
+            .str.strip()
+            .isin(DROPPED_GENERAL_REQUIREMENTS)
+        ]
 
     if general_req_rows.empty:
         logging.warning("General requirements section is missing.")

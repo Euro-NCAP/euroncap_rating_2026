@@ -32,6 +32,13 @@ CUT_OUT_SCENARIOS = {"CCR cut-out", "CMR cut-out"}
 # shed is the VUT's own: v_VUT - 2.
 BRAKING_SCENARIOS = {"CCRb", "CMRb"}
 
+# Car-to-Car and Car-to-Motorcyclist rows expect "Full avoidance" for a Green
+# result (Vehicle Assistance colour table). The verification sheet carries the
+# observed outcome as PASS/FAIL in this column next to the v_reduction Value.
+# Car-to-VRU expects a speed reduction instead, so its rows show "-".
+FULL_AVOIDANCE_COLUMN = "Full avoidance"
+NOT_APPLICABLE_CELL = "-"
+
 
 def get_green_v_reduction_threshold(
     scenario: str, v_scenario: int, v_target: int
@@ -93,6 +100,32 @@ def get_green_v_reduction_threshold(
         return float(v_scenario - GREEN_V_REDUCTION_OFFSET)
 
     return float(v_scenario - v_target - GREEN_V_REDUCTION_OFFSET)
+
+
+def get_full_avoidance_state(row: pd.Series, scenario: str) -> str | None:
+    """Observed full avoidance of a matrix row: "pass", "fail", or None.
+
+    None means the row is scored on v_reduction alone (the logic before the
+    column existed): a Car-to-VRU row, a sheet generated before the column was
+    added, or a cell left blank / "-".
+    """
+    if scenario in VRU_LONGITUDINAL_SCENARIOS:
+        return None
+    cell_value = row.get(FULL_AVOIDANCE_COLUMN)
+    if str(cell_value).strip() == NOT_APPLICABLE_CELL:
+        return None
+    state = common.classify_pass_fail_value(cell_value)
+    if state == "blank":
+        return None
+    # Anything but PASS scores as FAIL; say so when the cell is not a plain
+    # FAIL (e.g. a raw True/False), or every such row would fail silently.
+    if state == "fail" and str(cell_value).strip().upper() != "FAIL":
+        logger.warning(
+            f"'{FULL_AVOIDANCE_COLUMN}' value {cell_value!r} for scenario "
+            f"'{scenario}', test point '{row.get('Test point', '')}' is neither "
+            f"PASS nor FAIL; scoring it as FAIL."
+        )
+    return state
 
 
 def get_category_for_scenario(scenario: str) -> str:
@@ -342,6 +375,11 @@ def preprocess(
         verification_row["OEM Prediction"] = str(tp.color.value).capitalize()
         verification_row["Expected value"] = "v_reduction"
         verification_row["Value"] = np.nan
+        verification_row[FULL_AVOIDANCE_COLUMN] = (
+            NOT_APPLICABLE_CELL
+            if tp.attributes.get("Scenario") in VRU_LONGITUDINAL_SCENARIOS
+            else np.nan
+        )
         verification_rows.append(verification_row)
 
     # For the "CMRs straight" scenario,
@@ -373,6 +411,9 @@ def preprocess(
         "TTC",
         "Additional target",
         "OEM Prediction",
+        # Before the v_reduction pair so "Value" stays the last field, with the
+        # computed colour right after it.
+        FULL_AVOIDANCE_COLUMN,
         "Expected value",
         "Value",
     ]
@@ -643,6 +684,37 @@ def compute_score(dfs: dict[str, pd.DataFrame]) -> Dict:
                 possible_score = 0.5 * possible_score
 
             half_score = possible_score / 2
+
+            # Car-to-Car / Car-to-Motorcyclist with an observed full-avoidance
+            # outcome: PASS is the Green result (full score) whatever the
+            # v_reduction; FAIL caps the row at Orange, earned by
+            # v_reduction > 15. A blank cell (or a sheet without the column)
+            # falls through to the v_reduction-only logic below.
+            full_avoidance = get_full_avoidance_state(row, scenario)
+            if full_avoidance is not None and current_color.lower() in (
+                "green",
+                "orange",
+            ):
+                v_reduction = pd.to_numeric(row.get("Value"), errors="coerce")
+                if full_avoidance == "pass":
+                    score = possible_score
+                    result_color = common.PredictionColor.GREEN
+                elif v_reduction > ORANGE_V_REDUCTION_THRESHOLD:
+                    score = half_score
+                    result_color = common.PredictionColor.ORANGE
+                else:
+                    if pd.isna(v_reduction):
+                        logger.warning(
+                            f"Full avoidance FAIL without a v_reduction Value for "
+                            f"scenario '{scenario}', test point "
+                            f"'{row.get('Test point', '')}'; scoring 0."
+                        )
+                    score = 0.0
+                    result_color = common.PredictionColor.RED
+                acc_score_dict[scenario] += score
+                acc_verification_df.at[index, "Color"] = result_color.value.capitalize()
+                acc_verification_df.at[index, "Score"] = score
+                continue
 
             # No measured v_reduction yet (test point colored, but the assessor/OEM
             # hasn't filled in the Value cell) -- inherit the OEM prediction

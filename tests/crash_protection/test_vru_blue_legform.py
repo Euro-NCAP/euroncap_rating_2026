@@ -1885,91 +1885,122 @@ class TestResolveHeadformApillarValues(unittest.TestCase):
 
 
 # ===========================================================================
-# Stratified headform sampling
+# Headform verification selection over the whole grid
 # ===========================================================================
 
+# Eligible cells per WAD band and colour. Whole grid: green 57, yellow 80,
+# orange 27, brown 17, red 18 (199 cells); red 8 / 8 / 2 per band, so a
+# per-band split gives no band's red remainder a seat.
+_HEADFORM_GRID_BY_BAND = {
+    # band: (first matrix row, colour counts)
+    "Cyclist": (0, {"green": 10, "yellow": 15, "orange": 6, "brown": 4, "red": 8}),
+    "Adult": (7, {"green": 25, "yellow": 35, "orange": 11, "brown": 7, "red": 8}),
+    "Child": (13, {"green": 22, "yellow": 30, "orange": 10, "brown": 6, "red": 2}),
+}
+_HEAD_GRID_WIDTH = 21
 
-class TestAllocateBandQuotas(unittest.TestCase):
-    def test_zero_total_returns_all_zero(self):
-        alloc = vru_processing._allocate_band_quotas(
-            {"Cyclist": 10, "Adult": 10, "Child": 10}, 0
+
+class TestHeadformSelectionWholeGrid(unittest.TestCase):
+    """process_headform_test (sampling path): the verification points follow
+    the colour ratio of the whole grid (VRU Impact §4.4.2.2, §3.4.1.6) and
+    include one d green point when the grid has any (§3.4.1.4)."""
+
+    def _build_df(self, d_green_cells=()):
+        """Prediction grid DataFrame; matrix (i, j) <-> df (2 + i, 4 + j)."""
+        df = pd.DataFrame("grey", index=range(28), columns=range(4 + _HEAD_GRID_WIDTH))
+        for first_row, counts in _HEADFORM_GRID_BY_BAND.values():
+            colours = [c for c, n in counts.items() for _ in range(n)]
+            for k, colour in enumerate(colours):
+                i = first_row + k // _HEAD_GRID_WIDTH
+                j = k % _HEAD_GRID_WIDTH
+                df.iat[2 + i, 4 + j] = colour
+        for i, j in d_green_cells:
+            df.iat[2 + i, 4 + j] = "d green"
+        return df
+
+    def _params(self, n):
+        return pd.DataFrame(
+            {
+                "param_code": ["CP - VRU Head Impact"],
+                "Input parameter": ["Number of verification tests"],
+                "Value": [n],
+            }
         )
-        self.assertEqual(sum(alloc.values()), 0)
 
-    def test_min_one_per_band_when_total_allows(self):
-        alloc = vru_processing._allocate_band_quotas(
-            {"Cyclist": 100, "Adult": 1, "Child": 1}, 3
-        )
-        self.assertEqual(alloc, {"Cyclist": 1, "Adult": 1, "Child": 1})
+    def _select(self, df, n=10):
+        points = vru_processing.process_headform_test(df, self._params(n))
+        return [p for p in points if p.loadcase_name == "Headform"]
 
-    def test_proportional_split(self):
-        alloc = vru_processing._allocate_band_quotas(
-            {"Cyclist": 60, "Adult": 92, "Child": 74}, 10
-        )
-        self.assertEqual(sum(alloc.values()), 10)
-        self.assertTrue(all(quota >= 1 for quota in alloc.values()))
-        self.assertGreaterEqual(alloc["Adult"], alloc["Cyclist"])
+    def _colour_counts(self, points):
+        counts = {c: 0 for c in ("green", "yellow", "orange", "brown", "red")}
+        for point in points:
+            counts[point.color.value] += 1
+        return counts
 
-    def test_fewer_points_than_bands_prefers_largest(self):
-        alloc = vru_processing._allocate_band_quotas(
-            {"Cyclist": 5, "Adult": 50, "Child": 20}, 2
-        )
-        self.assertEqual(sum(alloc.values()), 2)
-        self.assertEqual(alloc["Adult"], 1)
-        self.assertEqual(alloc["Child"], 1)
-        self.assertEqual(alloc["Cyclist"], 0)
-
-    def test_request_covering_everything_returns_sizes(self):
-        sizes = {"Cyclist": 2, "Adult": 3}
-        self.assertEqual(vru_processing._allocate_band_quotas(sizes, 5), sizes)
-
-    def test_quota_never_exceeds_band_size(self):
-        alloc = vru_processing._allocate_band_quotas(
-            {"Cyclist": 2, "Adult": 100, "Child": 2}, 50
-        )
-        self.assertEqual(sum(alloc.values()), 50)
-        self.assertLessEqual(alloc["Cyclist"], 2)
-        self.assertLessEqual(alloc["Child"], 2)
-
-
-class TestStratifiedHeadformSample(unittest.TestCase):
-    def _cells(self, matrix_rows, per_row):
-        """Build (i, j, color) cells: per_row green cells in each matrix row."""
-        return [
-            (i, j, VruPredictionColor.GREEN)
-            for i in matrix_rows
-            for j in range(per_row)
-        ]
-
-    def test_every_band_with_eligible_cells_is_sampled(self):
-        # Cyclist rows i 0-6, Adult i 7-12, Child i 13-18
-        cells = self._cells([0, 1], 8) + self._cells([8, 9], 8) + self._cells([15], 8)
+    def test_headform_selection_follows_whole_grid_colour_ratio(self):
+        df = self._build_df()
         for _ in range(20):
-            sampled = vru_processing._stratified_headform_sample(cells, 5)
-            self.assertEqual(len(sampled), 5)
-            bands = {vru_processing.headform_body_region(18 - i) for i, _, _ in sampled}
-            self.assertEqual(bands, {"Cyclist", "Adult", "Child"})
-
-    def test_zero_requested_returns_empty(self):
-        self.assertEqual(
-            vru_processing._stratified_headform_sample(self._cells([0], 5), 0), []
-        )
-
-    def test_request_covering_everything_returns_all(self):
-        cells = self._cells([0, 8, 15], 3)
-        sampled = vru_processing._stratified_headform_sample(cells, 100)
-        self.assertEqual(sorted(sampled), sorted(cells))
-
-    def test_single_band_grid(self):
-        cells = self._cells([8, 9], 6)  # Adult only
-        sampled = vru_processing._stratified_headform_sample(cells, 4)
-        self.assertEqual(len(sampled), 4)
-        self.assertTrue(
-            all(
-                vru_processing.headform_body_region(18 - i) == "Adult"
-                for i, _, _ in sampled
+            points = self._select(df)
+            self.assertEqual(
+                self._colour_counts(points),
+                {"green": 3, "yellow": 4, "orange": 1, "brown": 1, "red": 1},
             )
+
+    def test_headform_selection_includes_one_d_green(self):
+        # Matrix row 6 (Cyclist, point row 12) is empty in the grid above.
+        d_green = [(6, 0), (6, 1), (6, 2)]
+        d_green_points = {(18 - i, 10 - j) for i, j in d_green}
+        df = self._build_df(d_green)
+        for _ in range(20):
+            points = self._select(df)
+            self.assertEqual(len(points), 10)
+            on_d_green = [p for p in points if (p.row, p.col) in d_green_points]
+            self.assertEqual(len(on_d_green), 1)
+            self.assertEqual(on_d_green[0].color, VruPredictionColor.GREEN)
+            # The d green point takes one of the three green seats.
+            self.assertEqual(
+                self._colour_counts(points),
+                {"green": 3, "yellow": 4, "orange": 1, "brown": 1, "red": 1},
+            )
+
+    def test_d_green_takes_largest_colour_seat_without_green_seat(self):
+        selected = [
+            (0, 0, VruPredictionColor.YELLOW),
+            (0, 1, VruPredictionColor.YELLOW),
+            (0, 2, VruPredictionColor.RED),
+        ]
+        result = vru_processing._add_d_green_point(
+            selected, [(5, 5, VruPredictionColor.D_GREEN)], 3
         )
+        self.assertEqual(len(result), 3)
+        self.assertIn((5, 5, VruPredictionColor.GREEN), result)
+        self.assertIn((0, 2, VruPredictionColor.RED), result)
+
+    def test_d_green_appended_when_pool_smaller_than_requested(self):
+        selected = [(0, 0, VruPredictionColor.GREEN)]
+        result = vru_processing._add_d_green_point(
+            selected, [(5, 5, VruPredictionColor.D_GREEN)], 3
+        )
+        self.assertEqual(
+            result,
+            [(0, 0, VruPredictionColor.GREEN), (5, 5, VruPredictionColor.GREEN)],
+        )
+
+    def test_no_d_green_point_when_zero_tests_requested(self):
+        df = self._build_df([(6, 0)])
+        self.assertEqual(self._select(df, n=0), [])
+
+    def test_explicit_selection_keeps_d_green_point(self):
+        df = self._build_df([(6, 0)])
+        points = vru_processing.process_headform_test(
+            df,
+            pd.DataFrame(),
+            input_selected_points={"Headform": [{"row": 12, "col": 10}]},
+        )
+        self.assertEqual(len(points), 1)
+        self.assertEqual((points[0].row, points[0].col), (12, 10))
+        self.assertEqual(points[0].color, VruPredictionColor.GREEN)
+        self.assertEqual(points[0].loadcase_name, "Headform")
 
 
 # ===========================================================================

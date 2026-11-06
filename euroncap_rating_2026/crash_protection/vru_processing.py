@@ -536,9 +536,12 @@ def extract_headform_candidate_points(vru_prediction_df):
             if color in (
                 VruPredictionColor.GREY,
                 VruPredictionColor.D_RED,
-                VruPredictionColor.D_GREEN,
             ):
                 continue
+            # A d green verification point is tested and scored as green
+            # (protocol §3.4.1.4), so a re-lock can keep it.
+            if color == VruPredictionColor.D_GREEN:
+                color = VruPredictionColor.GREEN
 
             point = VruTestPoint(row=18 - i, col=10 - j, color=color)
             point.loadcase_name = (
@@ -1505,102 +1508,40 @@ def get_num_verification_tests(vru_params, param_code):
         return 0
 
 
-def _allocate_band_quotas(band_sizes, n_total):
-    """Split n_total across WAD bands proportionally to their eligible-cell
-    counts (largest-remainder rounding), guaranteeing at least one point per
-    non-empty band whenever n_total allows. Quotas never exceed a band's size.
+def _add_d_green_point(selected, d_green_cells, n_total):
+    """Put one d green cell among the selected headform verification points.
+
+    VRU Impact §3.4.1.4: at least one verification test is always a green
+    point on the excluded glazed area. The point counts as one of the
+    n_total tests, takes one of the green seats of the colour-ratio
+    allocation and is tested and scored as green, so it is returned with
+    colour GREEN. When no green seat was allocated, it takes a seat of the
+    colour with the most seats. Without d green cells nothing changes.
 
     Args:
-        band_sizes (dict): band name -> number of eligible cells (all > 0).
+        selected (list): (i, j, color) cells sampled over the whole grid.
+        d_green_cells (list): (i, j, color) d green cells of the grid.
         n_total (int): requested number of verification points.
 
     Returns:
-        dict: band name -> allocated number of points.
+        list: the selected cells including one d green cell.
     """
-    bands = list(band_sizes)
-    total = sum(band_sizes.values())
-    if n_total >= total:
-        return dict(band_sizes)
-    if n_total < len(bands):
-        # Not enough points for every band: give one each to the largest bands.
-        alloc = {band: 0 for band in bands}
-        for band in sorted(bands, key=lambda b: band_sizes[b], reverse=True)[:n_total]:
-            alloc[band] = 1
-        return alloc
-
-    raw = {band: n_total * band_sizes[band] / total for band in bands}
-    alloc = {band: int(np.floor(raw[band])) for band in bands}
-    remainder = n_total - sum(alloc.values())
-    for band in sorted(bands, key=lambda b: raw[b] - alloc[b], reverse=True)[
-        :remainder
-    ]:
-        alloc[band] += 1
-
-    # Every non-empty band must receive at least one verification point.
-    for band in bands:
-        if alloc[band] == 0:
-            donor = max(bands, key=lambda b: alloc[b])
-            if alloc[donor] > 1:
-                alloc[donor] -= 1
-                alloc[band] = 1
-
-    # Cap each quota at the band size and hand the excess to bands with capacity.
-    excess = 0
-    for band in bands:
-        if alloc[band] > band_sizes[band]:
-            excess += alloc[band] - band_sizes[band]
-            alloc[band] = band_sizes[band]
-    while excess > 0:
-        candidates = [band for band in bands if alloc[band] < band_sizes[band]]
-        if not candidates:
-            break
-        band = max(candidates, key=lambda b: band_sizes[b] - alloc[b])
-        alloc[band] += 1
-        excess -= 1
-    return alloc
-
-
-def _stratified_headform_sample(filtered_colors, n_total, seed=None):
-    """Sample n_total verification points from the headform grid, stratified
-    by WAD band (Cyclist/Adult/Child) so that every band containing eligible
-    cells receives verification points whenever n_total allows. A single
-    colour-proportional draw over the whole grid can leave a band with no
-    verification test purely by chance, which would previously drop that
-    band's predicted score entirely.
-
-    Args:
-        filtered_colors (list): (i, j, color) matrix cells eligible for sampling.
-        n_total (int): requested number of verification points.
-        seed: forwarded to common.frequency_proportional_sample.
-
-    Returns:
-        list: sampled (i, j, color) cells.
-    """
-    if n_total <= 0:
-        return []
-    if n_total >= len(filtered_colors):
-        return list(filtered_colors)
-
-    band_cells = {}
-    for cell in filtered_colors:
-        # Matrix row i counts from the top of the grid; point row = 18 - i.
-        band = headform_body_region(18 - cell[0])
-        band_cells.setdefault(band, []).append(cell)
-    band_cells.pop(None, None)
-
-    quotas = _allocate_band_quotas(
-        {band: len(cells) for band, cells in band_cells.items()}, n_total
-    )
-    logger.info(f"Stratified headform sampling quotas per WAD band: {quotas}")
-
-    sampled = []
-    for band, cells in band_cells.items():
-        quota = quotas.get(band, 0)
-        if quota > 0:
-            sampled.extend(
-                common.frequency_proportional_sample(cells, quota, seed=seed)
+    if n_total <= 0 or not d_green_cells:
+        return selected
+    i, j, _ = random.choice(d_green_cells)
+    selected = list(selected)
+    if len(selected) >= n_total:
+        greens = [cell for cell in selected if cell[2] == VruPredictionColor.GREEN]
+        if greens:
+            selected.remove(random.choice(greens))
+        else:
+            seats = Counter(cell[2] for cell in selected)
+            color = max(seats, key=seats.get)
+            selected.remove(
+                random.choice([cell for cell in selected if cell[2] == color])
             )
-    return sampled
+    selected.append((i, j, VruPredictionColor.GREEN))
+    return selected
 
 
 def process_headform_test(vru_prediction_df, vru_params, input_selected_points=None):
@@ -1699,8 +1640,19 @@ def process_headform_test(vru_prediction_df, vru_params, input_selected_points=N
         )
     ]
 
-    selected_row_col_pairs = _stratified_headform_sample(
-        filtered_colors, num_verification_tests_head, seed=None
+    # Protocol §4.4.2.2 / §3.4.1.6: the colour ratio is taken over the whole
+    # grid, with no restriction on location.
+    selected_row_col_pairs = common.frequency_proportional_sample(
+        filtered_colors, num_verification_tests_head
+    )
+    d_green_cells = [
+        (i, j, color)
+        for i, row in enumerate(headforms_matrix)
+        for j, color in enumerate(row)
+        if color == VruPredictionColor.D_GREEN
+    ]
+    selected_row_col_pairs = _add_d_green_point(
+        selected_row_col_pairs, d_green_cells, num_verification_tests_head
     )
 
     logger.info(

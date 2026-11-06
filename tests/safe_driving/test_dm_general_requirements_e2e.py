@@ -10,8 +10,10 @@ The Driver Engagement protocol lists several conditions a DSM system must meet
 before it is eligible for any Driver monitoring points. The preprocessed
 "DE - DM verif." sheet carries one grey row per condition, and scoring gates
 on all of them: any blank leaves Driver monitoring unassessed, any FAIL scores
-it 0. The non-functional-system information conditions also accept N/A, which
-counts as a pass; the others do not accept it. A preprocessed file from before the split, with a single
+it 0. The impairment speed activation and "inform of non functional system"
+conditions also accept N/A, which counts as a pass; the others do not accept
+it. Rows removed from the protocol
+are ignored in files preprocessed before their removal. A preprocessed file from before the split, with a single
 "General requirements" row, must keep scoring as it did.
 """
 
@@ -28,11 +30,12 @@ from click.testing import CliRunner
 
 from euroncap_rating_2026 import common
 from euroncap_rating_2026.safe_driving import data_model, driver_monitoring
+from euroncap_rating_2026.safe_driving.compute_score import compute_score
 from euroncap_rating_2026.safe_driving.preprocess import preprocess
 
 SHEET = "DE - DM verif."
-# Rows 2-8 of the sheet: PASS / FAIL only.
-PASS_FAIL_REQUIREMENTS = [
+# Rows 2-13 of the sheet, in sheet order.
+GENERAL_REQUIREMENTS = [
     "Default ON at the start of every journey",
     "Deactivation is not possible with a momentary single push on a button",
     "Detection sensitivity shall not be manually adjustable",
@@ -43,9 +46,8 @@ PASS_FAIL_REQUIREMENTS = [
     "vehicle is moving forward at a speed of at least 50 km/h",
     "Assisted Driving prerequisite (≥50% of Driving collaboration and ≥50% of "
     "Driver monitoring)",
-]
-# Rows 9-15: non-functional-system information, PASS / FAIL / N/A.
-PASS_FAIL_NA_REQUIREMENTS = [
+    "Visual information about non-functional system shown permanently or "
+    "every [10] minutes",
     "Inform with visual and/or auditory cues of non functional system within "
     "10 seconds after the driver obstructs the sensor by gripping the upper "
     "portion of the steering wheel",
@@ -55,18 +57,29 @@ PASS_FAIL_NA_REQUIREMENTS = [
     "10 seconds after the driver wears a hat",
     "Inform with visual and/or auditory cues of non functional system within "
     "10 seconds after the driver wears dark sunglasses",
+]
+DISTRACTION_SPEED_ACTIVATION = GENERAL_REQUIREMENTS[4]
+IMPAIRMENT_SPEED_ACTIVATION = GENERAL_REQUIREMENTS[5]
+# PASS / FAIL / N/A: impairment speed activation and the four inform of non
+# functional system requirements. The others are PASS / FAIL only.
+PASS_FAIL_NA_REQUIREMENTS = [IMPAIRMENT_SPEED_ACTIVATION] + GENERAL_REQUIREMENTS[8:]
+PASS_FAIL_REQUIREMENTS = [
+    r for r in GENERAL_REQUIREMENTS if r not in PASS_FAIL_NA_REQUIREMENTS
+]
+# Removed from the protocol; files preprocessed before the removal still
+# carry them right after the PASS / FAIL / N/A rows.
+DROPPED_REQUIREMENTS = [
     "Inform with visual and/or auditory cues of non functional system within "
     "10 seconds for a driver with long head hair fringe obscuring eyes",
     "Inform with visual and/or auditory cues of non functional system within "
     "10 seconds for a driver with thick eyelash makeup",
-    "Visual information about non-functional system shown permanently or "
-    "every [10] minutes",
 ]
-GENERAL_REQUIREMENTS = PASS_FAIL_REQUIREMENTS + PASS_FAIL_NA_REQUIREMENTS
 # Worksheet rows of the requirements (row 1 is the header), then a blank
 # separator row, then the test-point table header.
 REQUIREMENT_ROWS = range(2, 2 + len(GENERAL_REQUIREMENTS))
-PASS_FAIL_NA_ROWS = REQUIREMENT_ROWS[len(PASS_FAIL_REQUIREMENTS) :]
+PASS_FAIL_NA_ROWS = [
+    REQUIREMENT_ROWS[GENERAL_REQUIREMENTS.index(r)] for r in PASS_FAIL_NA_REQUIREMENTS
+]
 TEST_POINT_HEADER_ROW = REQUIREMENT_ROWS.stop + 1
 
 
@@ -194,9 +207,10 @@ class TestGeneralRequirementsThroughPreprocess(unittest.TestCase):
         self.assertTrue(scores["Score"].isna().all())
 
     def test_na_counts_as_pass_where_allowed(self):
-        values = ["PASS"] * len(PASS_FAIL_REQUIREMENTS) + ["N/A"] * len(
-            PASS_FAIL_NA_REQUIREMENTS
-        )
+        values = [
+            "N/A" if requirement in PASS_FAIL_NA_REQUIREMENTS else "PASS"
+            for requirement in GENERAL_REQUIREMENTS
+        ]
         na_scores = self._score(self._verification_df(values))
         pass_scores = self._score(
             self._verification_df(["PASS"] * len(GENERAL_REQUIREMENTS))
@@ -204,11 +218,52 @@ class TestGeneralRequirementsThroughPreprocess(unittest.TestCase):
         self.assertGreater(na_scores["Score"].sum(), 0)
         pd.testing.assert_frame_equal(na_scores, pass_scores)
 
+    def test_na_on_impairment_speed_activation_scores_like_pass(self):
+        values = ["PASS"] * len(GENERAL_REQUIREMENTS)
+        values[GENERAL_REQUIREMENTS.index(IMPAIRMENT_SPEED_ACTIVATION)] = "N/A"
+        na_scores = self._score(self._verification_df(values))
+        pass_scores = self._score(
+            self._verification_df(["PASS"] * len(GENERAL_REQUIREMENTS))
+        )
+        self.assertGreater(na_scores["Score"].sum(), 0)
+        pd.testing.assert_frame_equal(na_scores, pass_scores)
+
+    def test_na_on_distraction_speed_activation_is_not_a_pass(self):
+        values = ["PASS"] * len(GENERAL_REQUIREMENTS)
+        values[GENERAL_REQUIREMENTS.index(DISTRACTION_SPEED_ACTIVATION)] = "N/A"
+        scores = self._score(self._verification_df(values))
+        self.assertTrue(scores["Score"].isna().all())
+
     def test_na_not_accepted_on_pass_fail_requirement(self):
         values = ["PASS"] * len(GENERAL_REQUIREMENTS)
         values[0] = "N/A"
         scores = self._score(self._verification_df(values))
         self.assertTrue(scores["Score"].isna().all())
+
+    def test_na_on_visual_information_is_not_a_pass(self):
+        values = ["PASS"] * len(GENERAL_REQUIREMENTS)
+        values[GENERAL_REQUIREMENTS.index(PASS_FAIL_REQUIREMENTS[-1])] = "N/A"
+        scores = self._score(self._verification_df(values))
+        self.assertTrue(scores["Score"].isna().all())
+
+    def test_old_layout_with_blank_dropped_rows_still_scores(self):
+        new_layout = self._verification_df(["PASS"] * len(GENERAL_REQUIREMENTS))
+        dropped = pd.DataFrame(
+            [{"Scenario": requirement} for requirement in DROPPED_REQUIREMENTS],
+            columns=new_layout.columns,
+        )
+        old_layout = pd.concat(
+            [
+                new_layout.iloc[: len(GENERAL_REQUIREMENTS)],
+                dropped,
+                new_layout.iloc[len(GENERAL_REQUIREMENTS) :],
+            ],
+            ignore_index=True,
+        )
+
+        new_scores = self._score(new_layout)
+        self.assertGreater(new_scores["Score"].sum(), 0)
+        pd.testing.assert_frame_equal(self._score(old_layout), new_scores)
 
     def test_stray_na_in_test_point_value_stays_blank(self):
         df = self._verification_df(["PASS"] * len(GENERAL_REQUIREMENTS))
@@ -244,6 +299,38 @@ class TestGeneralRequirementsThroughPreprocess(unittest.TestCase):
             )
         scores = driver_monitoring.compute_score(dfs)
         self.assertGreater(scores["Score"].sum(), 0)
+
+    def test_legacy_na_on_visual_information_keeps_pass_fail_dropdown(self):
+        """An N/A an old file carries on a PASS/FAIL-only requirement keeps
+        the PASS/FAIL dropdown in the written report, so it can be fixed."""
+        wb = openpyxl.load_workbook(self.preprocessed_file)
+        ws = wb[SHEET]
+        value_col = [c.value for c in ws[1]].index("Value") + 1
+        visual_row = REQUIREMENT_ROWS[
+            GENERAL_REQUIREMENTS.index(PASS_FAIL_REQUIREMENTS[-1])
+        ]
+        ws.cell(visual_row, value_col).value = "N/A"
+        with tempfile.TemporaryDirectory() as tmp:
+            filled = str(Path(tmp) / "filled.xlsx")
+            wb.save(filled)
+            out_dir = Path(tmp) / "out"
+            out_dir.mkdir()
+            result = CliRunner().invoke(
+                compute_score,
+                ["--input_file", filled, "--output_path", str(out_dir)],
+            )
+            self.assertEqual(result.exit_code, 0, result.output)
+            report = next(p for p in out_dir.iterdir() if "report" in p.name)
+            ws = openpyxl.load_workbook(report)[SHEET]
+            value_col = [c.value for c in ws[1]].index("Value") + 1
+            cell = ws.cell(visual_row, value_col)
+            self.assertEqual(cell.value, "N/A")
+            dropdowns = [
+                validation.formula1
+                for validation in ws.data_validations.dataValidation
+                if cell.coordinate in validation.sqref
+            ]
+        self.assertEqual(dropdowns, ['"PASS,FAIL"'])
 
 
 if __name__ == "__main__":

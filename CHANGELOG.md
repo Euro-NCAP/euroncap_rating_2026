@@ -6,6 +6,123 @@ follow the package version in `pyproject.toml`, which every command stamps into
 the workbooks it writes (a patch mismatch warns, a minor or major mismatch
 rejects the file).
 
+## [5.4.10] — 2026-11-06
+
+### Added
+
+- Crash protection: Rear Impact Lab Assessment Sheet v1.5 rows on
+  `CP - Rear Whiplash`, both PASS/FAIL. "Head restraint structure
+  assessment" opens the Static-Front load case: FAIL scores both front seats
+  0. "Effective height < 50 mm from interior" sits in each Static-Rear seat
+  row: PASS meets the effective-height step even when 720 / 770 mm is not
+  reached. A blank cell changes nothing, and files from the previous
+  template are accepted with both rows blank, so they score as before. The
+  `Static-Front` label now sits on the new structure row instead of the
+  Driver row. `crash_protection.dummy.parse_pass_fail` reads both rows;
+  `parse_non_use_position` still works.
+
+- Safe driving: new consistency checks `dm_claim_mismatch` and
+  `dm_claim_not_checkable`. The four "inform of non functional system" Driver
+  monitoring General requirements must be N/A when the OEM claims the
+  matching noise variable (hand on wheel at 12 o'clock, cap, hat, dark
+  sunglasses) Functional in `DE - DM pred.`, and PASS or FAIL when it is
+  claimed Non functional. A missing prediction sheet or a blank claim is
+  reported as not checkable. `safe_driving.consistency.check_dm_claims` runs
+  the check on plain values (the claims from `read_dm_claims`, the lab's
+  answers from `read_dm_claim_answers` or any other source), so it can run
+  when either the lab sheet or the prediction changes.
+
+- Safe driving: `VA - ACC verif.` has a new PASS/FAIL "Full avoidance"
+  column, before "Expected value", for the Car-to-Car and
+  Car-to-Motorcyclist rows. PASS scores Green whatever the v_reduction.
+  FAIL scores Orange above 15 km/h and Red otherwise, also when the
+  v_reduction is blank. Any other value scores as FAIL, with a warning in
+  the log. CPLA/CBLA rows show a fixed `-` and keep their
+  30 km/h bar. A blank cell, or a file preprocessed before the column
+  existed, scores on v_reduction as before. A Red or Grey prediction still
+  scores 0.
+
+### Changed
+
+- Safe driving: Driver monitoring General requirements follow the updated
+  Lab Assessment Sheet: 12 rows instead of 14. The hair fringe and eyelash
+  makeup rows are removed, and files preprocessed earlier have them ignored
+  in scoring. "Visual information about non-functional system" is now
+  PASS/FAIL only: N/A on it no longer counts as a pass and leaves Driver
+  monitoring unassessed. The test-point table header in `DE - DM verif.`
+  moves from row 17 to row 15.
+
+- Safe driving: the Driver monitoring General requirement "Speed activation
+  condition for the impairment driver states" now accepts N/A, which counts
+  as a pass, because labs usually cannot trigger drowsiness. Before, N/A left
+  Driver monitoring unassessed. No consistency check applies to this row.
+  The row keeps its place in `DE - DM verif.` and now has a PASS/FAIL/N/A
+  dropdown. `safe_driving.driver_monitoring.GENERAL_REQUIREMENTS` lists all
+  rows in sheet order.
+
+### Removed
+
+- Safe driving: `occupant_presence.get_cpd_score_df()`, the combined
+  Child presence detection table no longer used for scoring. Use
+  `get_cpd_scenario_score_df()`.
+
+### Fixed
+
+- Crash protection: VRU headform verification points now follow the colour
+  ratio of the whole prediction grid (VRU Impact §4.4.2.2, §3.4.1.6) instead
+  of being split over the Cyclist / Adult / Child bands first, which could
+  drop a colour entirely. When the grid has `d green` cells, one of them is
+  always selected (§3.4.1.4); it takes one of the green seats and is tested
+  and scored as green. An explicit selection that names a `d green` point now
+  keeps it instead of dropping it. Only new selections change; existing
+  verification sheets score as before.
+
+- Crash avoidance: Low Speed Collisions cells with no row on the verification
+  sheet now score their OEM prediction, as LSC §5.3 says, instead of 0. This
+  hits the CMCscp SfS and CMFtap SfS Corner Cases above 60 km/h, which are
+  not verification tests: a green prediction there now counts 1.0 (all-green
+  CMCscp SfS: 2.143 -> 3.0; CMFtap SfS: 2.25 -> 3.0). Red cells still score 0
+  and grey cells are still skipped. With the default point selection no other
+  scenario changes. When the sheet is built from given points
+  (`input_selected_points`), any other non-red, non-grey cell left off it now
+  also scores its prediction instead of 0, in every LSC scenario.
+- Crash protection: test penalties (`Test Scores` `Inspection [%]`) are now a
+  percentage of the adult dummies' points of the load case, as in Frontal
+  Impact §4.3.2 and Side Impact §4.2.2, instead of the whole test max score.
+  The child dummies (Q6, Q10, Q6-Side, Q10-Side) are no longer in the base,
+  and the base comes from the template max scores, not only from the dummies
+  that have a score. MPDB-50 and AE-MDB-60 scores change when a penalty is
+  set (MPDB 10 %: 2.0 -> 1.0 point deducted; AE-MDB 10 %: 1.5 -> 1.0); the
+  other stages have only adult dummies and keep their scores.
+- Crash avoidance: a claimed scenario whose column in its robustness
+  prediction sheet is blank no longer stops the whole score calculation with a
+  division by zero. Its robustness score counts as 0 in every total and shows
+  as `-` on its `Scenario Scores` Robustness row. No existing score changes.
+- Crash protection: the far side robustness head excursion criterion follows
+  Side Impact §3.5.4. A robustness load case passes when its colour equals the
+  main load case of the same pulse or is at most one zone worse, and it is not
+  red. A colour better than the main now passes, red never passes, a red or
+  capping main earns no robustness points, and without a far side
+  countermeasure only a green main does. Robustness scores change (e.g. main
+  orange, robustness red: 2 -> 0 points; main orange, robustness green:
+  0 -> 2).
+- Crash avoidance: an orange (BSM) prediction in the extended range of CC/CM
+  ELK OvU and OvI scores 0.5 point per cell, as in Lane Departure Collisions
+  §5.3.2, instead of 1.0. Extended scores of these scenarios can drop (e.g.
+  CC ELK OvU, 3 green + 1 orange cells: 0.125 -> 0.09375). Other extended
+  ranges keep 1.0 for any colour except red.
+- Safe driving: Child presence detection scores each scenario (Child left
+  behind, Child enters unlocked vehicle) on its own, against the Occupant
+  Monitoring §3 table for its Seat coverage. With "Rear seats", the front
+  seat elements are ignored (a warning is logged if they hold values), so a
+  rear-seats-only system with every element PASS now scores 3 / 0.5 instead
+  of 0 / 0. A pattern of one scenario no longer zeroes the other; Child
+  enters unlocked vehicle scores 0 when Child left behind scores 0; on all
+  seats with warning and intervention, one failed intervention scores as a
+  warning on all seats (3 / 1); a failed front warning with a passing front
+  intervention scores as rear seats only. An unlisted pattern logs an error
+  and scores 0. A missing Seat coverage scores as "All seats".
+
 ## [5.4.9] — 2026-10-14
 
 ### Fixed

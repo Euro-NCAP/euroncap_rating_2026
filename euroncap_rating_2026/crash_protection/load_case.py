@@ -5,13 +5,17 @@
 # See http://www.apache.org/licenses/LICENSE-2.0 for details.
 
 from pydantic import BaseModel, Field
-from typing import List
+from typing import List, Optional
 from euroncap_rating_2026.crash_protection.seat import Seat
-from euroncap_rating_2026.crash_protection.dummy import Dummy
+from euroncap_rating_2026.crash_protection.dummy import Dummy, parse_pass_fail
 import pandas as pd
 import logging
 
 logger = logging.getLogger(__name__)
+
+# Rear Impact LAS v1.5: a seat-less Static-Front row opening the load case.
+# FAIL zeroes the whole Static-Front score (Rear Impact protocol §3.1.1.2).
+HEAD_RESTRAINT_STRUCTURE = "Head restraint structure assessment"
 
 
 def _has_text(value):
@@ -30,6 +34,9 @@ class LoadCase(BaseModel):
     name: str
     seats: List[Seat] = Field(default_factory=list)
     raw_seats: List[Seat] = Field(default_factory=list)
+    # Static-Front only: the head restraint structure assessment (True =
+    # pass, False = fail, None = not assessed).
+    head_restraint_structure: Optional[bool] = None
 
     @property
     def id(self) -> str:
@@ -80,6 +87,7 @@ class LoadCase(BaseModel):
         load_case_name = row["Loadcase"]
 
         seats_info = []
+        head_restraint_structure = None
         for index in range(row_index, len(df)):
             row = df.iloc[index]
             if _has_text(row["Loadcase"]) and index != row_index:
@@ -88,6 +96,10 @@ class LoadCase(BaseModel):
             dummy = row["Dummy"]
             if _has_text(seat) and _has_text(dummy):
                 seats_info.append((index, seat, dummy))
+            elif not seats_info and row["Criteria"] == HEAD_RESTRAINT_STRUCTURE:
+                head_restraint_structure = parse_pass_fail(
+                    row["Value"], HEAD_RESTRAINT_STRUCTURE
+                )
         logger.debug(f"seats_info: {seats_info}")
 
         seats = []
@@ -100,7 +112,14 @@ class LoadCase(BaseModel):
             seats.append(seat)
             last_row_index = max(last_row_index, parsed_row_index)
 
-        return LoadCase(name=load_case_name, seats=seats), last_row_index
+        return (
+            LoadCase(
+                name=load_case_name,
+                seats=seats,
+                head_restraint_structure=head_restraint_structure,
+            ),
+            last_row_index,
+        )
 
     def __repr__(self):
         """

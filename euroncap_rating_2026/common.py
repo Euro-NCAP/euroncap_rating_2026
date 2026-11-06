@@ -2343,6 +2343,10 @@ CHECK_LDW_EXTENDED_COLOR = "ldw_extended_color"
 CHECK_VERSION_MISMATCH = "version_mismatch"
 CHECK_STALE_ACC_CUT_OUT = "stale_acc_cut_out"
 CHECK_REAR_TORSO_ANGLE = "rear_torso_angle"
+# Driver monitoring General requirement vs the OEM's Functional / Non
+# functional claim: a mismatch, or a claim that cannot be checked.
+CHECK_DM_CLAIM_MISMATCH = "dm_claim_mismatch"
+CHECK_DM_CLAIM_NOT_CHECKABLE = "dm_claim_not_checkable"
 
 
 @dataclass

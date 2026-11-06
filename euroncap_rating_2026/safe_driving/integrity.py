@@ -387,7 +387,7 @@ def find_consistency_findings(
     declares: the missing required inputs
     (find_missing_required_inputs) plus every report-only prediction-rule
     violation (consistency.find_prediction_inconsistencies --
-    stale_acc_cut_out). Each finding says which rule produced it in
+    stale_acc_cut_out, dm_claim_mismatch, dm_claim_not_checkable). Each finding says which rule produced it in
     ``check`` (common.CHECK_*). Same scope convention and error behaviour
     as find_missing_required_inputs: ValueError for an undeclared scope,
     common.TemplateIntegrityError for structural problems."""

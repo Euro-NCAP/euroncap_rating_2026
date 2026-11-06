@@ -12,9 +12,16 @@
   its Value cells stay blank, and a blank Value inherits the OEM's prediction
   at full credit (acc_performance.compute_score). Nothing else in the pipeline
   notices -- the version stamp cannot, since every layout stamped 5.4.5.
+- dm_claim_mismatch / dm_claim_not_checkable: the four "inform of non
+  functional system" Driver monitoring General requirements must agree with
+  the OEM's claim for the matching noise variable in "DE - DM pred.": N/A when
+  the element is claimed Functional, PASS or FAIL when it is claimed Non
+  functional. A missing prediction sheet or a blank claim cannot be checked.
 """
 
 import logging
+
+import openpyxl
 
 from euroncap_rating_2026 import common
 
@@ -109,6 +116,152 @@ def _find_stale_acc_cut_out_rows(wb, stage_element, stage_subelement) -> list:
     return findings
 
 
+DM_PREDICTION_SHEET = "DE - DM pred."
+DM_VERIFICATION_SHEET = "DE - DM verif."
+# "DE - DM pred." noise-variable element -> the General requirement it claims.
+_INFORM_PREFIX = (
+    "Inform with visual and/or auditory cues of non functional system within "
+    "10 seconds "
+)
+DM_CLAIM_REQUIREMENTS = {
+    "Hand on wheel at 12 o'clock position": _INFORM_PREFIX
+    + "after the driver obstructs the sensor by gripping the upper portion of "
+    "the steering wheel",
+    "Cap": _INFORM_PREFIX + "after the driver wears a cap",
+    "Hat": _INFORM_PREFIX + "after the driver wears a hat",
+    "Dark sunglasses": _INFORM_PREFIX + "after the driver wears dark sunglasses",
+}
+
+
+def read_dm_claims(ws) -> dict:
+    """Element -> Performance claim text ("" when blank) of the "Noise
+    variables" table of a "DE - DM pred." worksheet, located by its label in
+    column A. Element is column C, Performance column D; the table ends at
+    its first blank row."""
+    header_row = next(
+        (
+            row
+            for row in range(1, ws.max_row + 1)
+            if _cell_text(ws.cell(row=row, column=1).value) == "Noise variables"
+        ),
+        None,
+    )
+    claims = {}
+    if header_row is None:
+        return claims
+    for row in range(header_row + 1, ws.max_row + 1):
+        labels = [_cell_text(ws.cell(row=row, column=col).value) for col in (1, 2, 3)]
+        if not any(labels):
+            break
+        if labels[2]:
+            claims[labels[2]] = _cell_text(ws.cell(row=row, column=4).value)
+    return claims
+
+
+def read_dm_claim_answers(ws) -> tuple:
+    """(answers, cells) of the claimed General requirements in a "DE - DM
+    verif." worksheet: requirement -> Value and requirement -> cell
+    coordinate. Every row whose column A reads "Category" is a table header;
+    the requirements are read under any header carrying both "Scenario" and
+    "Value", so rows above the first table don't matter."""
+    answers, cells = {}, {}
+    scenario_col = value_col = None
+    for row in range(1, ws.max_row + 1):
+        if _cell_text(ws.cell(row=row, column=1).value) == "Category":
+            header = [_cell_text(cell.value) for cell in ws[row]]
+            has_columns = "Scenario" in header and "Value" in header
+            scenario_col = header.index("Scenario") + 1 if has_columns else None
+            value_col = header.index("Value") + 1 if has_columns else None
+            continue
+        if scenario_col is None:
+            continue
+        requirement = _cell_text(ws.cell(row=row, column=scenario_col).value)
+        if requirement in DM_CLAIM_REQUIREMENTS.values() and requirement not in answers:
+            answers[requirement] = ws.cell(row=row, column=value_col).value
+            cells[requirement] = f"{openpyxl.utils.get_column_letter(value_col)}{row}"
+    return answers, cells
+
+
+def check_dm_claims(claims, answers, cells=None) -> list:
+    """The OEM claims against the lab's answers on the four "inform of non
+    functional system" General requirements, as common.ConsistencyFinding:
+    dm_claim_mismatch (a Fail) when a Functional element is answered PASS or
+    FAIL, or a Non functional one N/A; dm_claim_not_checkable (Monitoring)
+    when the claim cannot be read.
+
+    *claims*: element -> claim text (read_dm_claims), or None when there is
+    no prediction. *answers*: requirement -> the lab's Value; a requirement
+    that is absent, blank or not PASS/FAIL/N/A is not checked yet. *cells*:
+    optional requirement -> cell coordinate, for the finding's ``cell``.
+    Takes plain values, so it can run whenever either side changes: on a lab
+    sheet upload and on a prediction resubmission."""
+    cells = cells or {}
+    findings = []
+    for element, requirement in DM_CLAIM_REQUIREMENTS.items():
+        value = answers.get(requirement)
+        if common.is_not_applicable(value):
+            answer = "N/A"
+        elif _cell_text(value).upper() in ("PASS", "FAIL"):
+            answer = _cell_text(value).upper()
+        else:
+            continue
+
+        location = f"{DM_VERIFICATION_SHEET} — {requirement}"
+        claim = _cell_text(claims.get(element)) if claims is not None else ""
+        if not claim:
+            reason = (
+                f"{DM_PREDICTION_SHEET} is missing"
+                if claims is None
+                else f"the {DM_PREDICTION_SHEET} claim for '{element}' is blank"
+            )
+            check = common.CHECK_DM_CLAIM_NOT_CHECKABLE
+            message = (
+                f"{location}: cannot be checked against the OEM claim, "
+                f"because {reason}."
+            )
+        else:
+            functional = claim.lower() == "functional"
+            if functional == (answer == "N/A"):
+                continue
+            expected = "N/A" if functional else "PASS or FAIL"
+            check = common.CHECK_DM_CLAIM_MISMATCH
+            message = (
+                f"{location}: the OEM claims '{element}' {claim} in "
+                f"{DM_PREDICTION_SHEET}, so this requirement must be "
+                f"{expected}, but {answer} was entered."
+            )
+        findings.append(
+            common.ConsistencyFinding(
+                sheet=DM_VERIFICATION_SHEET,
+                column="Value",
+                cell=cells.get(requirement, ""),
+                row_identity={"Scenario": requirement},
+                check=check,
+                message=message,
+            )
+        )
+    return findings
+
+
+def _find_dm_claim_mismatches(wb, stage_element, stage_subelement) -> list:
+    """check_dm_claims on a workbook that carries the lab's "DE - DM verif."
+    (the preprocessed file, or a lab sheet with the prediction added). Silent
+    without it."""
+    if not common.stage_elements_in_scope(
+        [("Driver Engagement", "Driver monitoring")], stage_element, stage_subelement
+    ):
+        return []
+    if DM_VERIFICATION_SHEET not in wb.sheetnames:
+        return []
+    claims = (
+        read_dm_claims(wb[DM_PREDICTION_SHEET])
+        if DM_PREDICTION_SHEET in wb.sheetnames
+        else None
+    )
+    answers, cells = read_dm_claim_answers(wb[DM_VERIFICATION_SHEET])
+    return check_dm_claims(claims, answers, cells)
+
+
 def find_prediction_inconsistencies(
     wb, stage_element: str = None, stage_subelement: str = None
 ) -> list:
@@ -118,4 +271,6 @@ def find_prediction_inconsistencies(
     another; scope validity is the caller's concern
     (integrity.find_consistency_findings validates it once).
     """
-    return _find_stale_acc_cut_out_rows(wb, stage_element, stage_subelement)
+    return _find_stale_acc_cut_out_rows(
+        wb, stage_element, stage_subelement
+    ) + _find_dm_claim_mismatches(wb, stage_element, stage_subelement)

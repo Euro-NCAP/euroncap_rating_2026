@@ -33,9 +33,15 @@ _NON_USE_PASS_NUMBER = 1000.0
 _NON_USE_FAIL_NUMBER = 0.0
 
 
-def parse_non_use_position(value):
-    """Read the Static-Rear "Non-Use position" assessment: True (pass),
-    False (fail) or None (not assessed). Accepts the inspector's PASS/FAIL
+# Rear Impact LAS v1.5, option b) of the Static-Rear effective height: the
+# roofline prevents 720 / 770 mm and the gap to it is 50 mm or less.
+EFFECTIVE_HEIGHT_NEAR_INTERIOR = "Effective height < 50 mm from interior"
+
+
+def parse_pass_fail(value, label=NON_USE_POSITION):
+    """Read a pass/fail assessment row (e.g. the Static-Rear "Non-Use
+    position"): True (pass), False (fail) or None (not assessed). *label*
+    names the row in the warning only. Accepts the inspector's PASS/FAIL
     words (case-insensitive, plus the usual synonyms) and the sheet
     encoding 1000 = pass / 0 = fail. Blank, NaN and N/A mean not assessed.
     Anything else is logged and treated as not assessed -- never as a pass,
@@ -55,7 +61,7 @@ def parse_non_use_position(value):
             value = float(text)
         except ValueError:
             logger.warning(
-                f"Unrecognised '{NON_USE_POSITION}' value {value!r}; "
+                f"Unrecognised '{label}' value {value!r}; "
                 "treating it as not assessed."
             )
             return None
@@ -67,10 +73,15 @@ def parse_non_use_position(value):
         if float(value) == _NON_USE_FAIL_NUMBER:
             return False
     logger.warning(
-        f"Unrecognised '{NON_USE_POSITION}' value {value!r}; "
-        "treating it as not assessed."
+        f"Unrecognised '{label}' value {value!r}; treating it as not assessed."
     )
     return None
+
+
+def parse_non_use_position(value):
+    """Read the Static-Rear "Non-Use position" assessment (see
+    parse_pass_fail)."""
+    return parse_pass_fail(value, NON_USE_POSITION)
 
 
 class Dummy(BaseModel):
@@ -97,6 +108,10 @@ class Dummy(BaseModel):
     # Static-Rear only: the "Non-Use position" assessment (True = pass,
     # False = fail, None = not assessed). A scoring input, not a modifier.
     non_use_position: Optional[bool] = None
+    # Static-Rear only: the "Effective height < 50 mm from interior"
+    # assessment, effective-height option b) (True = pass, False = fail,
+    # None = not assessed).
+    effective_height_near_interior: Optional[bool] = None
 
     @field_validator("score", mode="before")
     @classmethod
@@ -305,9 +320,17 @@ class Dummy(BaseModel):
         body_region_test_points_map = {}
         dummy_capping_for_contact = False
         dummy_non_use_position = None
+        dummy_effective_height_near_interior = None
 
+        has_loadcase_column = "Loadcase" in df.columns
         for i in range(row_index, len(df)):
-            if not pd.isna(df.iloc[i]["Dummy"]) and i != row_index:
+            # The block ends at the next dummy or the next load case (a load
+            # case can open with a seat-less row, e.g. the Static-Front head
+            # restraint structure assessment).
+            if i != row_index and (
+                not pd.isna(df.iloc[i]["Dummy"])
+                or (has_loadcase_column and not pd.isna(df.iloc[i]["Loadcase"]))
+            ):
                 break
 
             num_rows_to_inspect += 1
@@ -427,10 +450,18 @@ class Dummy(BaseModel):
                     # not a measurement: it never becomes a Measurement (no
                     # rule exists for it there) and is read by the Static-Rear
                     # score computation from the dummy instead.
-                    dummy_non_use_position = parse_non_use_position(row["Value"])
+                    dummy_non_use_position = parse_pass_fail(row["Value"])
                     logger.debug(
                         f"{NON_USE_POSITION} at row {row_index}: {row['Value']!r} "
                         f"-> {dummy_non_use_position}"
+                    )
+                    row_index += 1
+                    continue
+                if criteria_name == EFFECTIVE_HEIGHT_NEAR_INTERIOR:
+                    # Read like the Non-Use position: a pass/fail input to
+                    # the Static-Rear geometry ladder, not a measurement.
+                    dummy_effective_height_near_interior = parse_pass_fail(
+                        row["Value"], EFFECTIVE_HEIGHT_NEAR_INTERIOR
                     )
                     row_index += 1
                     continue
@@ -539,6 +570,7 @@ class Dummy(BaseModel):
             name=dummy_name,
             body_region_list=body_region_list,
             non_use_position=dummy_non_use_position,
+            effective_height_near_interior=dummy_effective_height_near_interior,
         )
         dummy.set_capping(dummy_capping_for_contact)
         dummy.apply_coupled_color_rule()

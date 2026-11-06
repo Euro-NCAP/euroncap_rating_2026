@@ -439,6 +439,215 @@ class TestOPSeatCoverageEnum(unittest.TestCase):
         )
 
 
+class TestChildPresenceSeatCoverage(unittest.TestCase):
+    """Each CPD scenario is scored on its own KPIs against the OM v1.2 §3
+    table column for its Seat coverage. With "Rear seats" the front KPIs are
+    not assessed at all."""
+
+    CLB = "Child left behind"
+    CEUV = "Child enters unlocked vehicle"
+    W = data_model.OPTypeOfSystem.WARNING.value
+    WI = data_model.OPTypeOfSystem.WARNING_AND_INTERVENTION.value
+    ALL = data_model.OPSeatCoverage.ALL_PASSENGER_SEATS.value
+    REAR = data_model.OPSeatCoverage.REAR_SEATS.value
+
+    FRONT_ELEMENTS = {
+        CLB: ["Front Seat - Warning", "Front Seat - Intervention"],
+        CEUV: ["Front compartment - Warning", "Front compartment - Intervention"],
+    }
+
+    def _input_params(self, clb, ceuv):
+        return pd.DataFrame(
+            {
+                "Scenario": [self.CLB, None, self.CEUV, None],
+                "Input parameter": ["Type of system", "Seat coverage"] * 2,
+                "Value": [clb[0], clb[1], ceuv[0], ceuv[1]],
+            }
+        )
+
+    def _score(self, clb, ceuv, values=None, extra_rows=()):
+        """Preprocess for *clb*/*ceuv* = (Type of system, Seat coverage), fill
+        every generated row PASS unless *values* maps (Scenario, Element) to
+        another value, append *extra_rows*, and score."""
+        input_params = self._input_params(clb, ceuv)
+        om_df = occupant_presence.preprocess({"Input parameters": input_params})
+        om_df["Value"] = om_df["Value"].astype(object)
+        scenario = om_df["Scenario"].replace("", np.nan).ffill()
+        for i in om_df.index:
+            om_df.at[i, "Value"] = (values or {}).get(
+                (scenario[i], om_df.at[i, "Element"]), "PASS"
+            )
+        extra = [
+            {
+                "Category": "Child presence detection",
+                "Scenario": s,
+                "Element": e,
+                "Value": v,
+            }
+            for s, e, v in extra_rows
+        ]
+        om_df = pd.concat([om_df, pd.DataFrame(extra)], ignore_index=True)
+        _, score_dict = occupant_presence.compute_classification_score(
+            {"Input parameters": input_params, "OM - Occ. presence verif.": om_df}
+        )
+        return score_dict[self.CLB], score_dict[self.CEUV]
+
+    def test_rear_seats_warning_and_intervention_all_pass(self):
+        self.assertEqual(
+            self._score((self.WI, self.REAR), (self.WI, self.REAR)), (3.0, 0.5)
+        )
+
+    def test_protocol_table_all_pass(self):
+        # OM v1.2 §3: (Type of system, Seat coverage) -> (CLB, CEUV)
+        table = {
+            (self.W, self.REAR): (1.5, 0.5),
+            (self.WI, self.REAR): (3.0, 0.5),
+            (self.W, self.ALL): (3.0, 1.0),
+            (self.WI, self.ALL): (4.0, 1.0),
+        }
+        for params, (clb_score, ceuv_score) in table.items():
+            with self.subTest(params=params):
+                self.assertEqual(self._score(params, params), (clb_score, ceuv_score))
+
+    def test_rear_seats_ignores_front_rows(self):
+        for front_value in ("PASS", "FAIL", None):
+            extra_rows = [
+                (scenario, element, front_value)
+                for scenario, elements in self.FRONT_ELEMENTS.items()
+                for element in elements
+            ]
+            with self.subTest(front_value=front_value):
+                self.assertEqual(
+                    self._score(
+                        (self.WI, self.REAR),
+                        (self.WI, self.REAR),
+                        extra_rows=extra_rows,
+                    ),
+                    (3.0, 0.5),
+                )
+
+    def test_rear_seats_front_values_logged(self):
+        extra_rows = [(self.CLB, "Front Seat - Warning", "PASS")]
+        with self.assertLogs(occupant_presence.logger, level="WARNING"):
+            self._score(
+                (self.WI, self.REAR), (self.WI, self.REAR), extra_rows=extra_rows
+            )
+
+    def test_mixed_coverage(self):
+        self.assertEqual(
+            self._score((self.WI, self.ALL), (self.WI, self.REAR)), (4.0, 0.5)
+        )
+        self.assertEqual(
+            self._score((self.WI, self.REAR), (self.WI, self.ALL)), (3.0, 1.0)
+        )
+
+    def test_all_seats_one_intervention_fail_scores_as_warning(self):
+        # Warning still works on all seats, so the §3 "Warning, All seats"
+        # score applies.
+        for element in ("Front Seat - Intervention", "Rear Seat - Intervention"):
+            with self.subTest(element=element):
+                self.assertEqual(
+                    self._score(
+                        (self.WI, self.ALL),
+                        (self.WI, self.ALL),
+                        {(self.CLB, element): "FAIL"},
+                    ),
+                    (3.0, 1.0),
+                )
+        for element in (
+            "Front compartment - Intervention",
+            "Rear Seat - Intervention",
+        ):
+            with self.subTest(element=element):
+                self.assertEqual(
+                    self._score(
+                        (self.WI, self.ALL),
+                        (self.WI, self.ALL),
+                        {(self.CEUV, element): "FAIL"},
+                    ),
+                    (4.0, 1.0),
+                )
+
+    def test_front_warning_fail_ignores_front_intervention(self):
+        # An intervention only adds to a warning: with the front warning
+        # FAIL, the front intervention result must not change the score.
+        cases = [
+            (self.CLB, "Front Seat", "PASS", (3.0, 1.0)),
+            (self.CLB, "Front Seat", "FAIL", (1.5, 1.0)),
+            (self.CEUV, "Front compartment", "PASS", (4.0, 0.5)),
+            (self.CEUV, "Front compartment", "FAIL", (4.0, 0.5)),
+        ]
+        for scenario, front, rear_intervention, expected in cases:
+            for front_intervention in ("PASS", "FAIL"):
+                values = {
+                    (scenario, f"{front} - Warning"): "FAIL",
+                    (scenario, f"{front} - Intervention"): front_intervention,
+                    (scenario, "Rear Seat - Intervention"): rear_intervention,
+                }
+                with self.subTest(
+                    scenario=scenario,
+                    rear_intervention=rear_intervention,
+                    front_intervention=front_intervention,
+                ):
+                    self.assertEqual(
+                        self._score((self.WI, self.ALL), (self.WI, self.ALL), values),
+                        expected,
+                    )
+
+    def test_unlisted_ceuv_pattern_does_not_zero_clb(self):
+        values = {(self.CEUV, "Rear Seat - Warning"): "FAIL"}
+        with self.assertLogs(occupant_presence.logger, level="ERROR"):
+            scores = self._score((self.WI, self.ALL), (self.WI, self.ALL), values)
+        self.assertEqual(scores, (4.0, 0.0))
+
+    def test_ceuv_scores_zero_when_clb_scores_zero(self):
+        values = {
+            (self.CLB, "Rear Seat - Warning"): "FAIL",
+            (self.CLB, "Rear Seat - Intervention"): "FAIL",
+        }
+        self.assertEqual(
+            self._score((self.WI, self.REAR), (self.WI, self.REAR), values),
+            (0.0, 0.0),
+        )
+
+    def test_ceuv_scores_zero_when_clb_na_with_retained_pass_rows(self):
+        # Sheet preprocessed with CLB fitted and filled PASS, then CLB's
+        # Type of system changed to N/A without preprocessing again.
+        fitted = self._input_params((self.WI, self.ALL), (self.WI, self.ALL))
+        om_df = occupant_presence.preprocess({"Input parameters": fitted})
+        om_df["Value"] = "PASS"
+        _, score_dict = occupant_presence.compute_classification_score(
+            {
+                "Input parameters": self._input_params(
+                    ("N/A", self.ALL), (self.WI, self.ALL)
+                ),
+                "OM - Occ. presence verif.": om_df,
+            }
+        )
+        self.assertEqual(score_dict[self.CLB], 0.0)
+        self.assertEqual(score_dict[self.CEUV], 0.0)
+
+    def test_missing_seat_coverage_scores_as_all_seats(self):
+        self.assertEqual(self._score((self.WI, None), (self.WI, None)), (0.0, 0.0))
+        self.assertEqual(
+            self._score(
+                (self.WI, None),
+                (self.WI, None),
+                extra_rows=[
+                    (scenario, element, "PASS")
+                    for scenario, elements in self.FRONT_ELEMENTS.items()
+                    for element in elements
+                ]
+                + [
+                    (scenario, f"Rear Seat - {kind}", "PASS")
+                    for scenario in (self.CLB, self.CEUV)
+                    for kind in ("Warning", "Intervention")
+                ],
+            ),
+            (4.0, 1.0),
+        )
+
+
 class TestChildPresenceNotApplicable(unittest.TestCase):
     """An "N/A" Type of system or Seat coverage input parameter means the
     child-presence system is not fitted: no verification rows are generated

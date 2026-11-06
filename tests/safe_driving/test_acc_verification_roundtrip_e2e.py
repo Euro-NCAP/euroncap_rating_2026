@@ -159,8 +159,8 @@ class TestAccMatrixRoundTrip(unittest.TestCase):
         blank top header over the matrix columns and the interior header."""
         ws = openpyxl.load_workbook(self.report_file)["VA - ACC verif."]
         self.assertEqual(
-            [ws.cell(1, c).value for c in range(1, 10)],
-            ["Category", "Scenario", None, None, None, None, None, None, "Value"],
+            [ws.cell(1, c).value for c in range(1, 11)],
+            ["Category", "Scenario", None, None, None, None, None, None, None, "Value"],
         )
         self.assertEqual(self._interior_header_row(ws), 9)
 

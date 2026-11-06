@@ -17,6 +17,7 @@ from euroncap_rating_2026.crash_protection.criteria import (
 from euroncap_rating_2026.crash_protection.compute_score import update_loadcase
 from euroncap_rating_2026.crash_protection.data_loader import (
     apply_farside_capping_rule,
+    farside_robustness_passes,
     load_data,
 )
 from euroncap_rating_2026.crash_protection.dummy import Dummy
@@ -429,92 +430,65 @@ class TestColorCriteria(unittest.TestCase):
 
 
 # ===========================================================================
-# 2. Robustness color comparison – unit tests (logic replicated as helper)
+# 2. Robustness color comparison – unit tests
 # ===========================================================================
 
 
 class TestFarsideRobustnessComparison(unittest.TestCase):
     """
-    Tests for the PASS/FAIL robustness color-comparison logic embedded in
-    load_data().  The comparison condition is replicated here so it can be
-    tested as a pure function without DataFrame overhead.
+    Tests for farside_robustness_passes(): the robustness colour may be equal
+    to or at most one zone worse than the main colour, may never be red, a red
+    or capping main earns nothing, and without a countermeasure only a green
+    main earns the reward.
     """
 
-    PASS = 100.0
-    FAIL = 0.0
+    ZONES = ["green", "yellow", "orange", "red", "capping"]
 
-    def _compare(self, main_color: str, robustness_color: str) -> float:
-        """Mirror of the comparison block in load_data."""
-        if main_color == robustness_color or (
-            (main_color == "green" and robustness_color == "yellow")
-            or (main_color == "yellow" and robustness_color == "green")
-            or (main_color == "yellow" and robustness_color == "orange")
-            or (main_color == "orange" and robustness_color == "yellow")
-            or (main_color == "orange" and robustness_color == "red")
-            or (main_color == "red" and robustness_color == "orange")
-        ):
-            return self.PASS
-        return self.FAIL
+    # (main, robustness) pairs that pass with a countermeasure; every other
+    # pair of ZONES fails.
+    PASSING_WITH_COUNTERMEASURE = {
+        ("green", "green"),
+        ("green", "yellow"),
+        ("yellow", "green"),
+        ("yellow", "yellow"),
+        ("yellow", "orange"),
+        ("orange", "green"),
+        ("orange", "yellow"),
+        ("orange", "orange"),
+    }
 
-    # -- Same-color pairs (always PASS) ------------------------------------
+    def test_all_pairs_with_countermeasure(self):
+        for main in self.ZONES:
+            for robustness in self.ZONES:
+                with self.subTest(main=main, robustness=robustness):
+                    self.assertEqual(
+                        farside_robustness_passes(main, robustness, True),
+                        (main, robustness) in self.PASSING_WITH_COUNTERMEASURE,
+                    )
 
-    def test_same_green(self):
-        self.assertEqual(self._compare("green", "green"), self.PASS)
+    def test_all_pairs_without_countermeasure(self):
+        for main in self.ZONES:
+            for robustness in self.ZONES:
+                with self.subTest(main=main, robustness=robustness):
+                    self.assertEqual(
+                        farside_robustness_passes(main, robustness, False),
+                        main == "green" and robustness in ("green", "yellow"),
+                    )
 
-    def test_same_yellow(self):
-        self.assertEqual(self._compare("yellow", "yellow"), self.PASS)
+    def test_orange_to_red_fails(self):
+        self.assertFalse(farside_robustness_passes("orange", "red", True))
 
-    def test_same_orange(self):
-        self.assertEqual(self._compare("orange", "orange"), self.PASS)
+    def test_red_to_red_fails(self):
+        self.assertFalse(farside_robustness_passes("red", "red", True))
 
-    def test_same_red(self):
-        self.assertEqual(self._compare("red", "red"), self.PASS)
+    def test_red_main_earns_no_reward(self):
+        self.assertFalse(farside_robustness_passes("red", "green", True))
 
-    # -- Adjacent pairs → PASS ---------------------------------------------
+    def test_better_colour_than_main_passes(self):
+        self.assertTrue(farside_robustness_passes("orange", "green", True))
 
-    def test_green_to_yellow_passes(self):
-        self.assertEqual(self._compare("green", "yellow"), self.PASS)
-
-    def test_yellow_to_green_passes(self):
-        self.assertEqual(self._compare("yellow", "green"), self.PASS)
-
-    def test_yellow_to_orange_passes(self):
-        self.assertEqual(self._compare("yellow", "orange"), self.PASS)
-
-    def test_orange_to_yellow_passes(self):
-        self.assertEqual(self._compare("orange", "yellow"), self.PASS)
-
-    def test_orange_to_red_passes(self):
-        self.assertEqual(self._compare("orange", "red"), self.PASS)
-
-    def test_red_to_orange_passes(self):
-        self.assertEqual(self._compare("red", "orange"), self.PASS)
-
-    # -- Non-adjacent / skipped-step pairs → FAIL --------------------------
-
-    def test_green_to_orange_fails(self):
-        self.assertEqual(self._compare("green", "orange"), self.FAIL)
-
-    def test_green_to_red_fails(self):
-        self.assertEqual(self._compare("green", "red"), self.FAIL)
-
-    def test_green_to_brown_fails(self):
-        self.assertEqual(self._compare("green", "brown"), self.FAIL)
-
-    def test_yellow_to_red_fails(self):
-        self.assertEqual(self._compare("yellow", "red"), self.FAIL)
-
-    def test_yellow_to_brown_fails(self):
-        self.assertEqual(self._compare("yellow", "brown"), self.FAIL)
-
-    def test_orange_to_green_fails(self):
-        self.assertEqual(self._compare("orange", "green"), self.FAIL)
-
-    def test_red_to_green_fails(self):
-        self.assertEqual(self._compare("red", "green"), self.FAIL)
-
-    def test_red_to_yellow_fails(self):
-        self.assertEqual(self._compare("red", "yellow"), self.FAIL)
+    def test_missing_main_colour_fails(self):
+        self.assertFalse(farside_robustness_passes(None, "green", True))
 
 
 # ===========================================================================
@@ -616,10 +590,11 @@ class TestFarsideLoadData(unittest.TestCase):
         self.assertEqual(head.get_bodyregion_score(), 0.0)
 
     def test_robustness_aemd_same_color_pass(self):
-        """Main=orange, robustness=orange → PASS."""
+        """Main=orange, robustness=orange, countermeasure → PASS."""
         dfs = _make_dfs(
             aemd_main_color="orange",
             aemd_robustness_colors=["orange"],
+            countermeasure=True,
         )
         sheet_dict, _ = load_data(dfs)
 
@@ -627,10 +602,11 @@ class TestFarsideLoadData(unittest.TestCase):
         self.assertEqual(head.get_bodyregion_score(), 100.0)
 
     def test_robustness_pole_adjacent_color_pass(self):
-        """Main=yellow, robustness=orange → PASS → bodyregion_score 100.0."""
+        """Main=yellow, robustness=orange, countermeasure → PASS → 100.0."""
         dfs = _make_dfs(
             pole_main_color="yellow",
             pole_robustness_colors=["orange"],
+            countermeasure=True,
         )
         sheet_dict, _ = load_data(dfs)
 
@@ -703,17 +679,67 @@ class TestFarsideLoadData(unittest.TestCase):
         head = _get_head_br(sheet_dict, "Robustness-AEMDB")
         self.assertEqual(head.get_bodyregion_score(), 100.0)
 
-    def test_robustness_pole_min_of_two_variants_when_one_fails(self):
+    def test_robustness_pole_min_of_two_variants_when_one_is_red(self):
+        """
+        Main-Pole orange with a countermeasure; Pole 75 high red, Pole 90
+        orange. Red is one zone above orange but can never pass → min=0.
+        """
         dfs = _make_dfs(
             pole_main_color="orange",
-            pole_robustness_colors=[
-                "yellow",
-                "green",
-            ],  # PASS, FAIL (green is 2 steps from orange)
+            pole_robustness_colors=["red", "orange"],  # FAIL, PASS
+            countermeasure=True,
         )
         sheet_dict, _ = load_data(dfs)
 
         head = _get_head_br(sheet_dict, "Robustness-Pole")
+        self.assertEqual(head.get_bodyregion_score(), 0.0)
+
+    def test_robustness_aemd_family_with_one_red_case_scores_zero(self):
+        """Four AEMDB cases equal to the orange main except one red → 0."""
+        dfs = _make_dfs(
+            aemd_main_color="orange",
+            aemd_robustness_colors=["orange", "orange", "red", "orange"],
+            countermeasure=True,
+        )
+        sheet_dict, _ = load_data(dfs)
+
+        head = _get_head_br(sheet_dict, "Robustness-AEMDB")
+        self.assertEqual(head.get_bodyregion_score(), 0.0)
+
+    def test_robustness_better_than_main_passes(self):
+        """Main=orange, robustness=green, countermeasure → PASS (not increased)."""
+        dfs = _make_dfs(
+            pole_main_color="orange",
+            pole_robustness_colors=["green", "yellow"],
+            countermeasure=True,
+        )
+        sheet_dict, _ = load_data(dfs)
+
+        head = _get_head_br(sheet_dict, "Robustness-Pole")
+        self.assertEqual(head.get_bodyregion_score(), 100.0)
+
+    def test_robustness_red_main_earns_no_reward(self):
+        """Main=red → no robustness reward, even for a green robustness case."""
+        dfs = _make_dfs(
+            aemd_main_color="red",
+            aemd_robustness_colors=["green"],
+            countermeasure=True,
+        )
+        sheet_dict, _ = load_data(dfs)
+
+        head = _get_head_br(sheet_dict, "Robustness-AEMDB")
+        self.assertEqual(head.get_bodyregion_score(), 0.0)
+
+    def test_robustness_without_countermeasure_needs_green_main(self):
+        """No countermeasure and main=yellow → no robustness reward."""
+        dfs = _make_dfs(
+            aemd_main_color="yellow",
+            aemd_robustness_colors=["yellow"],
+            countermeasure=False,
+        )
+        sheet_dict, _ = load_data(dfs)
+
+        head = _get_head_br(sheet_dict, "Robustness-AEMDB")
         self.assertEqual(head.get_bodyregion_score(), 0.0)
 
     # -----------------------------------------------------------------------
@@ -810,12 +836,12 @@ class TestFarsideLoadData(unittest.TestCase):
     def test_robustness_uses_correct_main_color_per_type(self):
         """Robustness-AEMDB compares against Main-AEMD color, not Main-Pole."""
         # Main-AEMD=green, robustness-AEMD=yellow → PASS (100)
-        # Main-Pole=orange, robustness-Pole=green  → FAIL (orange is 2 steps from green)
+        # Main-Pole=green, robustness-Pole=orange → FAIL (two zones worse)
         dfs = _make_dfs(
             aemd_main_color="green",
             aemd_robustness_colors=["yellow"],
-            pole_main_color="orange",
-            pole_robustness_colors=["green"],
+            pole_main_color="green",
+            pole_robustness_colors=["orange"],
         )
         sheet_dict, _ = load_data(dfs)
 

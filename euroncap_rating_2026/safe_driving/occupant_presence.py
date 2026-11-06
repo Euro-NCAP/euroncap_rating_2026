@@ -28,43 +28,99 @@ ceuv_rear_intervention; Child enters unlocked vehicle;Rear Seat - Intervention
 """
 
 
-def get_cpd_score_df() -> pd.DataFrame:
-    """Get the DataFrame with the scenarios and elements for Child Presence Detection scoring."""
-    cols = [
-        "clb_front_warning",
-        "clb_front_intervention",
-        "clb_rear_warning",
-        "clb_rear_intervention",
-        "ceuv_front_warning",
-        "ceuv_front_intervention",
-        "ceuv_rear_warning",
-        "ceuv_rear_intervention",
-        "child_left_behind_score",
-        "child_enters_unlocked_vehicle_score",
-        "final_score",
-    ]
+CPD_SCENARIO_CODES = {
+    "Child left behind": "clb",
+    "Child enters unlocked vehicle": "ceuv",
+}
+
+CPD_KPIS = [
+    "front_warning",
+    "front_intervention",
+    "rear_warning",
+    "rear_intervention",
+]
+
+
+def get_cpd_scenario_score_df() -> pd.DataFrame:
+    """Child Presence Detection score per scenario and Seat coverage.
+
+    "-" marks a KPI that is not assessed for that Seat coverage.
+    """
+    cols = ["scenario", "seat_coverage"] + CPD_KPIS + ["score"]
+    all_seats = data_model.OPSeatCoverage.ALL_PASSENGER_SEATS.value
+    rear_seats = data_model.OPSeatCoverage.REAR_SEATS.value
 
     data = [
-        ["PASS", "PASS", "PASS", "PASS", "PASS", "PASS", "PASS", "PASS", 4, 1, 5],
-        ["PASS", "PASS", "PASS", "PASS", "FAIL", "FAIL", "PASS", "PASS", 4, 0.5, 4.5],
-        ["PASS", "PASS", "PASS", "PASS", "FAIL", "FAIL", "FAIL", "FAIL", 4, 0, 4],
-        ["PASS", "FAIL", "PASS", "FAIL", "PASS", "PASS", "PASS", "PASS", 3, 1, 4],
-        ["PASS", "FAIL", "PASS", "FAIL", "PASS", "FAIL", "PASS", "FAIL", 3, 1, 4],
-        ["PASS", "FAIL", "PASS", "FAIL", "FAIL", "FAIL", "PASS", "PASS", 3, 0.5, 3.5],
-        ["PASS", "FAIL", "PASS", "FAIL", "FAIL", "FAIL", "PASS", "FAIL", 3, 0.5, 3.5],
-        ["PASS", "FAIL", "PASS", "FAIL", "FAIL", "FAIL", "FAIL", "FAIL", 3, 0, 3],
-        ["FAIL", "FAIL", "PASS", "PASS", "PASS", "PASS", "PASS", "PASS", 3, 1, 4],
-        ["FAIL", "FAIL", "PASS", "PASS", "FAIL", "PASS", "PASS", "FAIL", 3, 0.5, 3.5],
-        ["FAIL", "FAIL", "PASS", "PASS", "FAIL", "FAIL", "FAIL", "FAIL", 3, 0, 3],
-        ["FAIL", "FAIL", "PASS", "FAIL", "PASS", "PASS", "PASS", "PASS", 1.5, 1, 2.5],
-        ["FAIL", "FAIL", "PASS", "FAIL", "PASS", "FAIL", "PASS", "FAIL", 1.5, 1, 2.5],
-        ["FAIL", "FAIL", "PASS", "FAIL", "FAIL", "FAIL", "PASS", "PASS", 1.5, 0.5, 2],
-        ["FAIL", "FAIL", "PASS", "FAIL", "FAIL", "FAIL", "PASS", "FAIL", 1.5, 0.5, 2],
-        ["FAIL", "FAIL", "PASS", "FAIL", "FAIL", "FAIL", "FAIL", "FAIL", 1.5, 0, 1.5],
+        ["clb", all_seats, "PASS", "PASS", "PASS", "PASS", 4],
+        ["clb", all_seats, "PASS", "FAIL", "PASS", "FAIL", 3],
+        ["clb", all_seats, "PASS", "FAIL", "PASS", "PASS", 3],
+        ["clb", all_seats, "PASS", "PASS", "PASS", "FAIL", 3],
+        ["clb", all_seats, "FAIL", "FAIL", "PASS", "PASS", 3],
+        ["clb", all_seats, "FAIL", "FAIL", "PASS", "FAIL", 1.5],
+        ["clb", all_seats, "FAIL", "PASS", "PASS", "PASS", 3],
+        ["clb", all_seats, "FAIL", "PASS", "PASS", "FAIL", 1.5],
+        ["clb", all_seats, "FAIL", "FAIL", "FAIL", "FAIL", 0],
+        ["clb", rear_seats, "-", "-", "PASS", "PASS", 3],
+        ["clb", rear_seats, "-", "-", "PASS", "FAIL", 1.5],
+        ["clb", rear_seats, "-", "-", "FAIL", "FAIL", 0],
+        ["ceuv", all_seats, "PASS", "PASS", "PASS", "PASS", 1],
+        ["ceuv", all_seats, "PASS", "FAIL", "PASS", "FAIL", 1],
+        ["ceuv", all_seats, "PASS", "FAIL", "PASS", "PASS", 1],
+        ["ceuv", all_seats, "PASS", "PASS", "PASS", "FAIL", 1],
+        ["ceuv", all_seats, "FAIL", "FAIL", "PASS", "PASS", 0.5],
+        ["ceuv", all_seats, "FAIL", "FAIL", "PASS", "FAIL", 0.5],
+        ["ceuv", all_seats, "FAIL", "PASS", "PASS", "PASS", 0.5],
+        ["ceuv", all_seats, "FAIL", "PASS", "PASS", "FAIL", 0.5],
+        ["ceuv", all_seats, "FAIL", "FAIL", "FAIL", "FAIL", 0],
+        ["ceuv", rear_seats, "-", "-", "PASS", "PASS", 0.5],
+        ["ceuv", rear_seats, "-", "-", "PASS", "FAIL", 0.5],
+        ["ceuv", rear_seats, "-", "-", "FAIL", "FAIL", 0],
     ]
 
-    df = pd.DataFrame(data, columns=cols)
-    return df
+    return pd.DataFrame(data, columns=cols)
+
+
+def _score_cpd_scenario(
+    merged: pd.DataFrame, scenario: str, seat_coverage: str
+) -> float:
+    """Score one CPD scenario from its own KPIs and Seat coverage.
+
+    *merged* holds one row per CPD_code with the OM Value and the merge
+    indicator. Returns NaN when an assessed element is blank.
+    """
+    code = CPD_SCENARIO_CODES[scenario]
+    rows = merged[merged["CPD_code"].str.startswith(f"{code}_")].copy()
+    rows["kpi"] = rows["CPD_code"].str[len(code) + 1 :]
+
+    if seat_coverage == data_model.OPSeatCoverage.REAR_SEATS.value:
+        front = rows[rows["kpi"].str.startswith("front_")]
+        if not front["Value"].apply(common.is_empty_cell).all():
+            logger.warning(
+                f"'{scenario}' covers the rear seats only; "
+                f"ignoring the front seat values."
+            )
+        rows = rows[~rows["kpi"].str.startswith("front_")]
+
+    if ((rows["_merge"] == "both") & rows["Value"].apply(common.is_empty_cell)).any():
+        return np.nan
+
+    # Missing entries (element not applicable to this vehicle) are FAIL
+    values = rows["Value"].fillna("FAIL").astype(str).str.strip().str.upper()
+    kpi_values = dict(zip(rows["kpi"], values))
+
+    score_df = get_cpd_scenario_score_df()
+    match = (score_df["scenario"] == code) & (
+        score_df["seat_coverage"] == seat_coverage
+    )
+    for kpi in CPD_KPIS:
+        match &= score_df[kpi] == kpi_values.get(kpi, "-")
+    if not match.any():
+        logger.error(
+            f"No CPD score for '{scenario}' with Seat coverage '{seat_coverage}' "
+            f"and elements {kpi_values}; scoring the scenario 0.0."
+        )
+        return 0.0
+    return float(score_df.loc[match, "score"].iloc[0])
 
 
 def _generate_occupant_presence_rows(category_name, scenario_data, scenario_name):
@@ -295,64 +351,37 @@ def compute_classification_score(
             indicator=True,
         )
 
-        any_applicable_element_blank = (
-            (merged["_merge"] == "both") & merged["Value"].apply(common.is_empty_cell)
-        ).any()
+        merged = merged.drop_duplicates(subset=["CPD_code"], keep="last")
+        logger.debug(f"Merged DataFrame for CPD scoring:\n{merged}")
 
-        if any_applicable_element_blank:
-            presence_score_dict["Child left behind"] = np.nan
-            presence_score_dict["Child enters unlocked vehicle"] = np.nan
-        else:
-            # Missing entries (element not applicable to this vehicle) are FAIL
-            merged["Value"] = (
-                merged["Value"].fillna("FAIL").astype(str).str.strip().str.upper()
+        # Each scenario is scored on its own KPIs and Seat coverage. A
+        # missing Seat coverage scores the scenario as "All seats".
+        input_parameters_df = dfs.get("Input parameters", pd.DataFrame())
+        for scenario in CPD_SCENARIO_CODES:
+            scenario_params = _extract_scenario_input_params(
+                input_parameters_df, scenario
             )
-            logger.debug(
-                f"Merged DataFrame for CPD scoring after filling missing values:\n{merged}"
-            )
-
-            # Long -> wide: CPD_code becomes columns, Value becomes row values
-            cpd_input_wide = (
-                merged[["CPD_code", "Value"]]
-                .drop_duplicates(subset=["CPD_code"], keep="last")
-                .set_index("CPD_code")
-                .T.reset_index(drop=True)
-            )
-            logger.debug(f"CPD input wide DataFrame:\n{cpd_input_wide}")
-
-            # Merge with CPD score lookup table
-            cpd_score_df = get_cpd_score_df()
-            cpd_cols = [
-                "clb_front_warning",
-                "clb_front_intervention",
-                "clb_rear_warning",
-                "clb_rear_intervention",
-                "ceuv_front_warning",
-                "ceuv_front_intervention",
-                "ceuv_rear_warning",
-                "ceuv_rear_intervention",
-            ]
-
-            # Ensure all required CPD columns exist
-            for col in cpd_cols:
-                if col not in cpd_input_wide.columns:
-                    cpd_input_wide[col] = "FAIL"
-
-            cpd_input_wide = cpd_input_wide[cpd_cols]
-
-            scored = cpd_input_wide.merge(cpd_score_df, on=cpd_cols, how="left")
-
-            if scored.empty or scored["final_score"].isna().all():
-                presence_score_dict["Child left behind"] = 0.0
-                presence_score_dict["Child enters unlocked vehicle"] = 0.0
+            # A not-fitted system scores 0.0 here already, so the CEUV
+            # prerequisite below sees it even if old PASS rows remain.
+            if data_model.is_not_applicable(
+                scenario_params.get("Type of system")
+            ) or data_model.is_not_applicable(scenario_params.get("Seat coverage")):
+                presence_score_dict[scenario] = 0.0
+                continue
+            seat_coverage = scenario_params.get("Seat coverage")
+            if str(seat_coverage).strip() != data_model.OPSeatCoverage.REAR_SEATS.value:
+                seat_coverage = data_model.OPSeatCoverage.ALL_PASSENGER_SEATS.value
             else:
-                score_row = scored.iloc[0]
-                presence_score_dict["Child left behind"] = float(
-                    score_row["child_left_behind_score"]
-                )
-                presence_score_dict["Child enters unlocked vehicle"] = float(
-                    score_row["child_enters_unlocked_vehicle_score"]
-                )
+                seat_coverage = data_model.OPSeatCoverage.REAR_SEATS.value
+            presence_score_dict[scenario] = _score_cpd_scenario(
+                merged, scenario, seat_coverage
+            )
+
+        # OM v1.2 §3.1.1: the CEUV system must also cover child left behind,
+        # so CEUV cannot score while CLB scores 0 or is not yet assessed.
+        clb_score = presence_score_dict["Child left behind"]
+        if pd.isna(clb_score) or clb_score == 0.0:
+            presence_score_dict["Child enters unlocked vehicle"] = clb_score
 
     # N/A override: an explicit "N/A" for Type of system or Seat coverage in
     # the Input parameters sheet means the system is not fitted -- the

@@ -433,15 +433,17 @@ class TestLegacyWorkbookMigration(unittest.TestCase):
     def test_file_path_migrates_rows(self):
         wb = self._sanitized_wb()
         ws = wb["CP - Rear Whiplash"]
-        self.assertEqual(ws["B39"].value, SECOND_ROW)
-        self.assertEqual(ws["E41"].value, "Non-Use position")
+        # One row further down than in the legacy file (the Static-Front
+        # structure row), and an added option b) row per rear seat row.
+        self.assertEqual(ws["B40"].value, SECOND_ROW)
+        self.assertEqual(ws["E43"].value, "Non-Use position")
         self.assertEqual(
-            [ws.cell(row=r, column=9).value for r in range(39, 44)],
-            [730, 780, None, 300, 300],
+            [ws.cell(row=r, column=9).value for r in range(40, 46)],
+            [730, 780, None, None, 300, 300],
         )
-        self.assertEqual(ws["B44"].value, THIRD_ROW)
+        self.assertEqual(ws["B46"].value, THIRD_ROW)
         self.assertEqual(
-            [ws.cell(row=r, column=9).value for r in range(44, 49)], [None] * 5
+            [ws.cell(row=r, column=9).value for r in range(46, 52)], [None] * 6
         )
         params = wb["Input parameters"]
         self.assertEqual(params["D9"].value, "Torso angle (rear second row)")
@@ -465,12 +467,13 @@ class TestLegacyWorkbookMigration(unittest.TestCase):
         whiplash = dfs["CP - Rear Whiplash"]
         seat = whiplash["Seat position"].ffill()
         second = whiplash[seat == SECOND_ROW]
-        self.assertEqual(second["Criteria"].tolist()[2], "Non-Use position")
+        self.assertEqual(second["Criteria"].tolist()[3], "Non-Use position")
         values = second["Value"].tolist()
         self.assertEqual(
-            [values[0], values[1], values[3], values[4]], [730, 780, 300, 300]
+            [values[0], values[1], values[4], values[5]], [730, 780, 300, 300]
         )
         self.assertTrue(pd.isna(values[2]))
+        self.assertTrue(pd.isna(values[3]))
         self.assertTrue(whiplash[seat == THIRD_ROW]["Value"].isna().all())
         params = dfs["Input parameters"]
         by_name = dict(zip(params["Input parameter"], params["Value"]))
@@ -501,14 +504,14 @@ class TestLegacyWorkbookMigration(unittest.TestCase):
     def test_current_format_keeps_its_non_use_value(self):
         wb = openpyxl.load_workbook(self.pristine_path)
         ws = wb["CP - Rear Whiplash"]
-        self.assertEqual(ws["E41"].value, "Non-Use position")
-        ws["I41"].value = "PASS"
-        ws["I46"].value = "FAIL"
+        self.assertEqual(ws["E43"].value, "Non-Use position")
+        ws["I43"].value = "PASS"
+        ws["I49"].value = "FAIL"
         sanitized_path = integrity.rebuild_trusted_input(self._save(wb))
         self.addCleanup(os.remove, sanitized_path)
         sanitized = openpyxl.load_workbook(sanitized_path, data_only=True)
-        self.assertEqual(sanitized["CP - Rear Whiplash"]["I41"].value, "PASS")
-        self.assertEqual(sanitized["CP - Rear Whiplash"]["I46"].value, "FAIL")
+        self.assertEqual(sanitized["CP - Rear Whiplash"]["I43"].value, "PASS")
+        self.assertEqual(sanitized["CP - Rear Whiplash"]["I49"].value, "FAIL")
 
     def test_legacy_file_claiming_a_third_row_is_rejected(self):
         ws = self.wb["CP - Rear Whiplash"]
@@ -543,15 +546,16 @@ class TestLegacyWorkbookMigration(unittest.TestCase):
         wb = openpyxl.load_workbook(self.pristine_path)
         ws = wb["CP - Rear Whiplash"]
         self.assertEqual(ws["A29"].value, "Static-Front")
-        ws["B29"].value = "Rear"
+        self.assertEqual(ws["B30"].value, "Driver")
+        ws["B30"].value = "Rear"
         with self.assertRaises(common.TemplateIntegrityError):
             integrity.rebuild_trusted_input(self._save(wb))
 
     def test_criteria_rename_applied_to_static_front_is_rejected(self):
         wb = openpyxl.load_workbook(self.pristine_path)
         ws = wb["CP - Rear Whiplash"]
-        self.assertEqual(ws["E31"].value, "Effective height modifier")
-        ws["E31"].value = "Non-Use position"
+        self.assertEqual(ws["E32"].value, "Effective height modifier")
+        ws["E32"].value = "Non-Use position"
         with self.assertRaises(common.TemplateIntegrityError):
             integrity.rebuild_trusted_input(self._save(wb))
 
@@ -567,7 +571,7 @@ class TestLegacyWorkbookMigration(unittest.TestCase):
         dfs = integrity.rebuild_trusted_input_dfs(
             make_legacy_cp_dfs(self.pristine_path)
         )
-        self.assertEqual(len(dfs["CP - Rear Whiplash"]), 47)
+        self.assertEqual(len(dfs["CP - Rear Whiplash"]), 50)
         self.assertEqual(len(dfs["Input parameters"]), 12)
 
 
