@@ -118,7 +118,17 @@ def add_general_requirements_rows(verification_test_dfs: dict) -> dict:
             driveability_row = None
             driver_state_row = None
 
+        # LDC v1.2 §5.1 / §5.3.2: an orange (BSM) cell in the ELK overtaking
+        # extended range earns its half point only when BSM passes.
+        if "LDC - Car & PTW" in sheet_name:
+            blind_spot_monitoring_row = [""] * df.shape[1]
+            blind_spot_monitoring_row[0] = "Blind Spot Monitoring"
+        else:
+            blind_spot_monitoring_row = None
+
         row_list = [general_requirements_row]
+        if blind_spot_monitoring_row is not None:
+            row_list.append(blind_spot_monitoring_row)
         if driveability_row is not None:
             row_list.append(driveability_row)
         if driver_state_row is not None:
@@ -148,7 +158,9 @@ def add_general_requirements_rows(verification_test_dfs: dict) -> dict:
     return updated_dfs
 
 
-def add_verification_sheets_to_dfs(dfs: dict, input_selected_points=None) -> dict:
+def add_verification_sheets_to_dfs(
+    dfs: dict, input_selected_points=None, protocol=None
+) -> dict:
     """Return a copy of *dfs* with CA verification sheets added.
 
     Runs ``preprocess_stage_subelement`` for every stage/subelement pair in
@@ -161,6 +173,9 @@ def add_verification_sheets_to_dfs(dfs: dict, input_selected_points=None) -> dic
         input_selected_points: Optional dict of manually chosen test points
             forwarded to ``preprocess_stage_subelement``.  ``None`` triggers
             automatic (random) selection.
+        protocol: Rating protocol; None reads the marker in dfs["Version"]
+            and falls back to Euro NCAP. Only Euro NCAP draws the LSC
+            ``Verification step`` column.
 
     Returns:
         New dict equal to *dfs* plus the ``"{prefix} verif."`` sheets.
@@ -170,6 +185,7 @@ def add_verification_sheets_to_dfs(dfs: dict, input_selected_points=None) -> dic
     # it from the caller -- this is the dataframe-in/dataframe-out sibling
     # of preprocess()'s rebuild_trusted_input call, for callers that
     # only ever have DataFrames.
+    protocol = common.resolve_protocol(protocol, dfs=dfs)
     dfs = integrity.rebuild_trusted_input_dfs(dfs)
 
     verification_test_dfs = {}
@@ -202,6 +218,7 @@ def add_verification_sheets_to_dfs(dfs: dict, input_selected_points=None) -> dic
             stage_element,
             stage_subelement,
             input_selected_points=input_selected_points,
+            protocol=protocol,
         )
 
         stage_subelements_result[(stage_element, stage_subelement)] = (
@@ -265,6 +282,7 @@ def preprocess(input_file, output_path):
         print(f"Error: {e}")
         sys.exit(1)
 
+    protocol = common.get_protocol_from_file(input_file)
     try:
         dfs = common.read_excel_file_to_dfs(
             sanitized_input_file, preserve_na_sheets=data_model.PRESERVE_NA_SHEETS
@@ -282,7 +300,10 @@ def preprocess(input_file, output_path):
 
             try:
                 stage_subelement = preprocess_stage_subelement(
-                    dfs, current_stage_element, current_stage_subelement
+                    dfs,
+                    current_stage_element,
+                    current_stage_subelement,
+                    protocol=protocol,
                 )
             except ValueError as e:
                 print(f"Error: {e}")

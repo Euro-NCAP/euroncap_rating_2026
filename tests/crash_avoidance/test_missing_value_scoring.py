@@ -400,6 +400,83 @@ class TestElkOvertakingOrangeExtended(unittest.TestCase):
         self.assertAlmostEqual(self._extended_score("CC ELK On"), total)
 
 
+class TestElkOvertakingOrangeExtendedBlindSpotMonitoring(unittest.TestCase):
+    """LDC §5.1: an orange (BSM) ELK overtaking extended cell earns its half
+    point only when Blind Spot Monitoring passes; otherwise it earns 0, and
+    the usual §5.3.2 normalisation and banding decide the score."""
+
+    def _extended_score(self, test_name, colors, bsm_passed):
+        points = [
+            matrix_processing.TestPoint(
+                row=0,
+                col=i,
+                color=color,
+                test_range=matrix_processing.TestRange.EXTENDED,
+            )
+            for i, color in enumerate(colors)
+        ]
+        _, extended_score = test_info.compute_predicted_score(
+            test_name, points, bsm_passed=bsm_passed
+        )
+        return extended_score
+
+    ALL_ORANGE = [common.PredictionColor.ORANGE] * 4
+    MIXED = [common.PredictionColor.GREEN] * 3 + [common.PredictionColor.ORANGE]
+
+    def test_all_orange_bsm_pass_bands_to_half(self):
+        total = data_model.TOTAL_SCORES["CC ELK OvU"]["Extended"]
+        score = self._extended_score("CC ELK OvU", self.ALL_ORANGE, True)
+        self.assertAlmostEqual(score, 0.5 * total)
+
+    def test_all_orange_bsm_fail_scores_zero(self):
+        score = self._extended_score("CC ELK OvU", self.ALL_ORANGE, False)
+        self.assertEqual(score, 0.0)
+
+    def test_mixed_bsm_pass_bands_to_three_quarters(self):
+        total = data_model.TOTAL_SCORES["CM ELK OvI"]["Extended"]
+        score = self._extended_score("CM ELK OvI", self.MIXED, True)
+        self.assertAlmostEqual(score, 0.75 * total)
+
+    def test_mixed_bsm_fail_bands_to_three_quarters(self):
+        # 3/4 = 75 % -> still the 75 % band.
+        total = data_model.TOTAL_SCORES["CM ELK OvI"]["Extended"]
+        score = self._extended_score("CM ELK OvI", self.MIXED, False)
+        self.assertAlmostEqual(score, 0.75 * total)
+
+    def test_oncoming_orange_ignores_bsm(self):
+        total = data_model.TOTAL_SCORES["CC ELK On"]["Extended"]
+        score = self._extended_score("CC ELK On", self.ALL_ORANGE, False)
+        self.assertAlmostEqual(score, total)
+
+
+class TestBlindSpotMonitoringPassed(unittest.TestCase):
+    """The Blind Spot Monitoring row is read from the Car & PTW verif. sheet."""
+
+    def _df(self, value):
+        return pd.DataFrame(
+            {
+                "Scenario": ["General requirements", "Blind Spot Monitoring"],
+                "Value": ["PASS", value],
+            }
+        )
+
+    def test_pass(self):
+        self.assertTrue(test_info._blind_spot_monitoring_passed(self._df("PASS")))
+        self.assertTrue(test_info._blind_spot_monitoring_passed(self._df(" pass ")))
+
+    def test_fail_or_blank_fails(self):
+        for value in ["FAIL", "", None, np.nan]:
+            with self.subTest(value=value):
+                self.assertFalse(
+                    test_info._blind_spot_monitoring_passed(self._df(value))
+                )
+
+    def test_missing_row_passes(self):
+        # A template generated before the row existed scores as it did then.
+        df = pd.DataFrame({"Scenario": ["General requirements"], "Value": ["PASS"]})
+        self.assertTrue(test_info._blind_spot_monitoring_passed(df))
+
+
 def _make_robustness_df(rows):
     """Build a minimal scenario DataFrame for _has_robustness_column_failures tests."""
     return pd.DataFrame(rows)

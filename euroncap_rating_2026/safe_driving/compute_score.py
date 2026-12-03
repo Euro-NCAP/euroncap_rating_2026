@@ -112,6 +112,11 @@ def get_updated_dfs(
         steering_assistance.compute_score(dfs)
     )
     logger.debug(f"Steering assistance score dict: {steering_assistance_score_dict}")
+    # Rear seats: always Seat 4 to Seat 9, each with its Max score (0 for an
+    # N/A seat) from the verif. sheet.
+    scenario_scores_df = seatbelt_usage.apply_rear_seat_max_scores(
+        scenario_scores_df, updated_omseatbelt_df
+    )
     # Update Scenario Scores sheet
     scenario_scores_df = common.update_scoring_sheet(
         scenario_scores_df, seatbelt_score_dict, key_column="Scenario"

@@ -445,7 +445,10 @@ def compute_classification_score(
 
     logger.info(f"presence_score_dict:\n{presence_score_dict}")
 
+    # Keep every Element, as preprocess does: a CEUV row whose Element equals
+    # the last CLB Element must keep its label, or the sheet written back
+    # from this one can no longer be filled and scored by (Scenario, Element).
     om_df = common.opposite_ffill(
-        om_df, exclude_columns=["Value", "Score"], group_column="Category"
+        om_df, exclude_columns=["Element", "Value", "Score"], group_column="Category"
     )
     return om_df, presence_score_dict

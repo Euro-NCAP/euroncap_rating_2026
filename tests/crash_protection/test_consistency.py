@@ -7,11 +7,13 @@
 """Report-only prediction collector for crash_protection
 (consistency.find_prediction_inconsistencies) and its integration into
 integrity.find_consistency_findings. Asymmetric legform patterns are
-accepted: only no_prediction_provided is reported on the VRU sheet."""
+accepted; the two aPLI rows must still match each other
+(apli_rows_mismatch)."""
 
 import unittest
 
 import openpyxl
+import openpyxl.utils
 
 from euroncap_rating_2026 import common
 from euroncap_rating_2026.crash_protection import consistency, integrity
@@ -67,18 +69,19 @@ class TestLegformPredictionFindings(unittest.TestCase):
         )
 
     def test_asymmetric_sa_st_is_accepted(self):
-        # SA at G28 mirrored by ST at W28: the retired symmetry rule flagged
+        # SA at G mirrored by ST at W: the retired symmetry rule flagged
         # both cells; Euro NCAP accepts the pattern, so nothing may
-        # be reported for them.
-        self.ws["G28"] = "SA"
-        self.ws["W28"] = "ST"
+        # be reported for them. Both aPLI rows carry it (apli_rows_mismatch).
+        for row in (28, 29):
+            self.ws[f"G{row}"] = "SA"
+            self.ws[f"W{row}"] = "ST"
 
         findings = consistency.find_prediction_inconsistencies(self.wb)
 
         self.assertEqual(
             {f.check for f in findings}, {common.CHECK_NO_PREDICTION_PROVIDED}
         )
-        # Leg Impact now has a prediction (G28/W28), so only Pelvis Impact
+        # Leg Impact now has a prediction (G/W), so only Pelvis Impact
         # (still untouched) and Headforms trip no_prediction_provided.
         self.assertEqual(
             {f.row_identity.get("Section") for f in findings},
@@ -124,6 +127,7 @@ class TestLegformPredictionFindings(unittest.TestCase):
         # missing_input finding for the empty cells, and no finding for the
         # asymmetric SA either.
         self.ws["G28"] = "SA"
+        self.ws["G29"] = "SA"
 
         findings = integrity.find_consistency_findings(
             self.wb, "VRU Impact", "Leg Impact"
@@ -181,6 +185,98 @@ class TestNoPredictionProvidedFindings(unittest.TestCase):
         self.assertEqual(finding.cell, "A1")
         self.assertIn("Headforms", finding.description)
         self.assertIn("no prediction provided", finding.description)
+
+
+class TestApliRowsMismatchFindings(unittest.TestCase):
+    """aPLI - Femur (row 28) and aPLI - Knee & Tibia (row 29) must carry the
+    same prediction at every grid point; each differing point is reported
+    with both cells."""
+
+    # Worksheet column of grid point L+n: L+10 is E, L+0 is O, L-10 is Y.
+    @staticmethod
+    def _col(point):
+        return openpyxl.utils.get_column_letter(15 - point)
+
+    def setUp(self):
+        from importlib.resources import files
+
+        self.pristine_path = str(files("data").joinpath("cp_template.xlsx"))
+        self.wb = openpyxl.load_workbook(self.pristine_path, data_only=True)
+        self.ws = self.wb["CP - VRU Prediction"]
+
+    def _mismatches(self, *scope):
+        return [
+            f
+            for f in consistency.find_prediction_inconsistencies(self.wb, *scope)
+            if f.check == common.CHECK_APLI_ROWS_MISMATCH
+        ]
+
+    def test_identical_rows_are_clean(self):
+        for point in range(7, -8, -1):
+            mark = "ST" if point % 2 else "SA"
+            self.ws[f"{self._col(point)}28"] = mark
+            self.ws[f"{self._col(point)}29"] = mark
+        self.ws[f"{self._col(0)}28"] = "T"
+        self.ws[f"{self._col(0)}29"] = "T"
+
+        self.assertEqual(self._mismatches(), [])
+
+    def test_femur_sa_over_tested_knee_tibia_is_reported(self):
+        # Femur ST at odd points, SA at even ones; Knee & Tibia T at 0, SA at
+        # +-4, ST elsewhere. The rows differ at 0, +-2 and +-6.
+        for point in range(7, -8, -1):
+            col = self._col(point)
+            self.ws[f"{col}28"] = "ST" if point % 2 else "SA"
+            if point == 0:
+                self.ws[f"{col}29"] = "T"
+            elif abs(point) == 4:
+                self.ws[f"{col}29"] = "SA"
+            else:
+                self.ws[f"{col}29"] = "ST"
+
+        findings = self._mismatches()
+
+        self.assertEqual(
+            [f.row_identity["Grid point"] for f in findings],
+            ["L+6", "L+2", "L+0", "L-2", "L-6"],
+        )
+        at_zero = findings[2]
+        self.assertEqual(at_zero.sheet, "CP - VRU Prediction")
+        self.assertEqual(at_zero.cell, "O28")
+        self.assertEqual(at_zero.column, "O")
+        self.assertIn("aPLI - Femur (O28) is SA", at_zero.description)
+        self.assertIn("aPLI - Knee & Tibia (O29) is T", at_zero.description)
+
+    def test_one_row_filled_other_empty_is_reported(self):
+        self.ws["E29"] = "T"
+
+        findings = self._mismatches()
+
+        self.assertEqual(len(findings), 1)
+        self.assertEqual(findings[0].cell, "E28")
+        self.assertIn("aPLI - Femur (E28) is empty", findings[0].description)
+        self.assertIn("aPLI - Knee & Tibia (E29) is T", findings[0].description)
+
+    def test_reported_under_leg_impact_scopes_only(self):
+        self.ws["E29"] = "T"
+
+        self.assertEqual(len(self._mismatches("VRU Impact", "Leg Impact")), 1)
+        self.assertEqual(len(self._mismatches("VRU Impact", "Pelvis & Leg Impact")), 1)
+        self.assertEqual(self._mismatches("VRU Impact", "Pelvis Impact"), [])
+        self.assertEqual(self._mismatches("VRU Impact", "Head Impact"), [])
+
+    def test_surfaced_by_find_consistency_findings(self):
+        self.ws["E28"] = "ST"
+        self.ws["E29"] = "T"
+
+        findings = integrity.find_consistency_findings(
+            self.wb, "VRU Impact", "Leg Impact"
+        )
+
+        self.assertEqual(
+            [f.cell for f in findings if f.check == common.CHECK_APLI_ROWS_MISMATCH],
+            ["E28"],
+        )
 
 
 if __name__ == "__main__":

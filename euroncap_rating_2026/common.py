@@ -2338,6 +2338,9 @@ CHECK_LSC_DOORING = "lsc_dooring"
 CHECK_CPLA_CBLA_COHERENCE = "cpla_cbla_coherence"
 CHECK_FCW_COLOR = "fcw_color"
 CHECK_NO_PREDICTION_PROVIDED = "no_prediction_provided"
+# Crash protection: the aPLI - Femur and aPLI - Knee & Tibia legform rows
+# must carry identical predictions at every grid point.
+CHECK_APLI_ROWS_MISMATCH = "apli_rows_mismatch"
 CHECK_SCENARIO_NA_CONSISTENCY = "scenario_na_consistency"
 CHECK_LDW_EXTENDED_COLOR = "ldw_extended_color"
 CHECK_VERSION_MISMATCH = "version_mismatch"
@@ -3808,6 +3811,13 @@ def set_header_by_row(ws, row_id, header_fill, header_font):
             cell.font = header_font
 
 
+# Verification-test order column (Vehicle Assistance ACC "Test selection",
+# LSC v1.2 4.2): "Initial" rows are tested first, "Follow-up" rows only when
+# an earlier result asks for them.
+VERIFICATION_STEP_COLUMN = "Verification step"
+VERIFICATION_STEP_INITIAL = "Initial"
+VERIFICATION_STEP_FOLLOW_UP = "Follow-up"
+
 VERIFICATION_COLUMN_ORDER = [
     "Scenario",
     "Function",
@@ -3827,6 +3837,7 @@ VERIFICATION_COLUMN_ORDER = [
     "Robustness layer",
     "Verification condition",
     "Test point",
+    VERIFICATION_STEP_COLUMN,
     "OEM Prediction",
     "Expected value baseline",
     "Value baseline",

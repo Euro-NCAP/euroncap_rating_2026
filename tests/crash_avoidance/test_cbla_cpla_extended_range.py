@@ -174,10 +174,10 @@ class TestCblaExtendedRangeIsAttributeBased(unittest.TestCase):
         self, _mock_plot
     ):
         """
-        After test_info.collapse_cpla_cbla_aeb_duplicate_rows removes the
-        choice-band (Target speed=20) duplicate at 50 km/h because it
-        declared AEB, the surviving fixed-band (Target speed=15) row at 50
-        km/h is standard at *both* 50% and 25% IL. 60 km/h's duplicate was
+        On a prediction frame collapsed by an older version (its choice-band
+        row at Target speed 20, 50 km/h was removed because it declared AEB;
+        CBLA is no longer collapsed), the surviving fixed-band (Target
+        speed=15) row at 50 km/h is standard at *both* 50% and 25% IL. 60 km/h's duplicate was
         kept (declared FCW), so it keeps the unpromoted two-row shape.
         """
         rows_info = [(f"{v} km/h", "15 km/h", "AEB") for v in (20, 30, 40, 50, 60)] + [

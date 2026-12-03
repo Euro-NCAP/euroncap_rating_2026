@@ -726,6 +726,18 @@ def _parse_test_point(tp_str):
         return None, None
 
 
+def _scores_by_test_point(body_region):
+    """Yield (test point, score) for each scored criterion of *body_region*.
+    A blank Test point cell (merged in the sheet) takes the last one above it."""
+    last_tp = None
+    for criteria in body_region._criteria:
+        tp = criteria.test_point
+        if tp is not None and not pd.isna(tp):
+            last_tp = tp
+        if criteria.get_score() is not None:
+            yield last_tp, criteria.get_score()
+
+
 def _resolve_legform_blue_values(legform_loadcases):
     """Infer missing Values for blue (T/ST/SA) legform criteria before scoring.
 
@@ -1296,7 +1308,11 @@ class VruTestData:
                             vru_score.max_points / vru_max_points_sum * 10.0
                         )
 
-        # Compute the sum of minimum criteria scores and count for each VRU legform body region
+        # Compute the sum of minimum criteria scores and count for each VRU legform body region.
+        # VRU Impact §4.4.4: Femur and Knee & Tibia take the worst criterion per
+        # grid point, averaged over the grid points. A seat group may hold one
+        # point (per-point layout) or every point (preprocess' section layout),
+        # so the minimum is taken per test point inside each seat.
         legform_body_regions = ["Pelvis", "Femur", "Knee & Tibia"]
         legform_min_score_sum = {br: 0.0 for br in legform_body_regions}
         legform_counts = {br: 0 for br in legform_body_regions}
@@ -1304,17 +1320,14 @@ class VruTestData:
         for load_case in vru_legform_loadcases:
             for seat in load_case.seats:
                 dummy = seat.dummy
-                # For Knee & Tibia, collect all criteria from both regions
-                knee_tibia_scores = []
+                # Per test point; Knee and Tibia share their row-2 point.
+                femur_by_point = {}
+                knee_tibia_by_point = {}
                 for body_region in dummy.body_region_list:
                     br_name = body_region.name
                     if br_name == "Knee" or br_name == "Tibia":
-                        criteria_scores = [
-                            c.get_score()
-                            for c in body_region._criteria
-                            if c.get_score() is not None
-                        ]
-                        knee_tibia_scores.extend(criteria_scores)
+                        for test_point, score in _scores_by_test_point(body_region):
+                            knee_tibia_by_point.setdefault(test_point, []).append(score)
                         for c in body_region._criteria:
                             logger.debug(
                                 f"criteria score for {br_name}: {c.get_score()}, test point: {getattr(c, 'test_point', None)}"
@@ -1336,18 +1349,19 @@ class VruTestData:
                         )
                         legform_counts[br_name] += len(criteria_scores)
                     elif br_name == "Femur":
-                        min_score = min(criteria_scores)
+                        for test_point, score in _scores_by_test_point(body_region):
+                            femur_by_point.setdefault(test_point, []).append(score)
+                for br_name, by_point in (
+                    ("Femur", femur_by_point),
+                    ("Knee & Tibia", knee_tibia_by_point),
+                ):
+                    for test_point, scores in by_point.items():
+                        min_score = min(scores)
                         logger.debug(
-                            f"Minimum score for {br_name}: {min_score}, test point: {getattr(c, 'test_point', None)}"
+                            f"Minimum score for {br_name}: {min_score}, test point: {test_point}"
                         )
                         legform_min_score_sum[br_name] += min_score
                         legform_counts[br_name] += 1
-                # After collecting, process Knee & Tibia as one region
-                if knee_tibia_scores:
-                    min_score = min(knee_tibia_scores)
-                    logger.debug(f"Minimum score for Knee & Tibia: {min_score}")
-                    legform_min_score_sum["Knee & Tibia"] += min_score
-                    legform_counts["Knee & Tibia"] += 1
         logger.debug("legform_min_score_sum: %s", legform_min_score_sum)
         logger.debug("legform_counts: %s", legform_counts)
         # Calculate the final values: sum divided by 100 and by the count for each body region
@@ -1389,23 +1403,13 @@ def compute_vru_score(vru_test_points, body_region):
         region_color_counts.get(color, 0) * weight
         for color, weight in VruScore.COLOR_WEIGHTS.items()
     )
-    # Calculate max_points using vru_test_points_all for the region
-
-    count_valid = sum(
-        p.color
-        not in (
-            VruPredictionColor.GREY,
-            VruPredictionColor.GREEN_40,
-            VruPredictionColor.GREEN_30,
-        )
-        for p in region_cells
+    # VRU Impact §4.4.2: the maximum total equals the number of grid points.
+    # Every non-grey point counts once, A-pillar points included; their
+    # 1/2/3 weights only apply to the points scored (compute_a_pillar).
+    region_score.max_points = float(
+        sum(p.color != VruPredictionColor.GREY for p in region_cells)
     )
-    count_green_40 = sum(p.color == VruPredictionColor.GREEN_40 for p in region_cells)
-    count_green_30 = sum(p.color == VruPredictionColor.GREEN_30 for p in region_cells)
-    logger.info(
-        f"Max points for {body_region}: valid={count_valid}, green_40={count_green_40}, green_30={count_green_30}"
-    )
-    region_score.max_points = count_valid + count_green_40 * 3 + count_green_30 * 2
+    logger.info(f"Max points for {body_region}: {region_score.max_points}")
     logger.info(f"{body_region} score: {region_score}")
     return region_score
 
@@ -2207,7 +2211,8 @@ def process_headform_vru_loadcases(vru_test_points):
 
 
 def process_legform_criteria(criteria, test_point, oem_prediction):
-    criteria.criteria_type = CriteriaType.VRU_CRITERIA
+    # Legform rows keep the standard tolerance (interval_step / 4), not the
+    # 10 % VRU tolerance of the headform; Euro NCAP agreed on this logic.
     # Write blank Value so the user fills T/ST cells and SA cells are auto-computed
     # from adjacent T/ST values at compute-score time.  Using NaN (not 0.0) ensures
     # that _resolve_legform_blue_values detects SA as "not yet resolved" and looks up

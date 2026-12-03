@@ -1473,6 +1473,112 @@ class TestCrashProtectionFileScore(unittest.TestCase):
         )
 
 
+class TestFarsideRobustnessCountermeasure(unittest.TestCase):
+    """Side Impact §3.5.4 through the full scoring: without a far side
+    countermeasure, robustness load cases score only when the main load
+    case of the same pulse is green.
+
+    Unlike the load_data tests in test_farside.py, whose fixture passes a
+    Python bool, this sets "Countermeasure?" to the template's "Yes"/"No"
+    text. "No" is truthy, so only this test catches the rule being handed
+    the unparsed cell value instead of the parsed countermeasure."""
+
+    def _robustness_scores(self, countermeasure):
+        dfs = _make_dfs_max()
+        params = dfs["Input parameters"]
+        params.loc[params["Input parameter"] == "Countermeasure?", "Value"] = (
+            countermeasure
+        )
+        # Main and robustness excursions all yellow.
+        dfs["CP - Side Farside"] = _make_side_farside_df(
+            excursion_color="Yellow", value=0
+        )
+        dummy_scores = calculate_score(dfs)["CP - Dummy Scores"]
+        rows = dummy_scores[
+            dummy_scores["Loadcase"].isin(["Robustness-AEMDB", "Robustness-Pole"])
+        ]
+        return dict(zip(rows["Loadcase"], rows["Score"]))
+
+    def test_yellow_main_with_countermeasure_scores_robustness(self):
+        self.assertEqual(
+            self._robustness_scores("Yes"),
+            {"Robustness-AEMDB": 2.0, "Robustness-Pole": 2.0},
+        )
+
+    def test_yellow_main_without_countermeasure_scores_no_robustness(self):
+        self.assertEqual(
+            self._robustness_scores("No"),
+            {"Robustness-AEMDB": 0.0, "Robustness-Pole": 0.0},
+        )
+
+
+class TestFarsidePelvisLumbarModifier(unittest.TestCase):
+    """Side Impact 4.2.3 through the full scoring: in a far side main load
+    case, Fpubic symphysis >= 2.8 kN, Fy lumbar >= 2.0 kN, Fz lumbar >= 3.5 kN
+    or Mx lumbar >= 120 Nm costs 25% of the load case's maximum score, once
+    however many are exceeded. Robustness load cases take no modifiers
+    (3.5.4)."""
+
+    def _score(self, pelvis, load_case="Main-AEMDB"):
+        dfs = _make_dfs_max()
+        farside = dfs["CP - Side Farside"]
+        start = farside.index[farside["Loadcase"] == load_case][0]
+        # The load case block ends at the next named load case.
+        named = farside.index[farside["Loadcase"].notna() & (farside.index > start)]
+        end = named[0] if len(named) else len(farside)
+        for criteria, value in pelvis.items():
+            row = farside.index[
+                (farside.index > start)
+                & (farside.index < end)
+                & (farside["Criteria"] == criteria)
+            ][0]
+            farside.loc[row, "Value"] = value
+        result = calculate_score(dfs)
+        dummy = result["CP - Dummy Scores"]
+        scores = dict(zip(dummy["Loadcase"], dummy["Score"]))
+        regions = result["CP - Body region scores"]
+        head = regions[regions["Loadcase"] == load_case].iloc[0]
+        return scores, head["Modifiers"], head["Score"]
+
+    def test_main_pole_exceedance_costs_25_percent(self):
+        scores, modifiers, head_score = self._score(
+            {"Mx lumbar": 130.0}, load_case="Main-Pole"
+        )
+        self.assertAlmostEqual(scores["Main-Pole"], 1.5)
+        self.assertAlmostEqual(head_score, 1.5)
+        self.assertAlmostEqual(modifiers, 25.0)
+        self.assertAlmostEqual(scores["Main-AEMDB"], 2.0)
+        self.assertAlmostEqual(scores["Robustness-Pole"], 2.0)
+
+    def test_one_exceedance_costs_25_percent_of_the_main_load_case(self):
+        scores, modifiers, head_score = self._score({"Fpubic symphysis": 5.0})
+        self.assertAlmostEqual(scores["Main-AEMDB"], 1.5)
+        self.assertAlmostEqual(head_score, 1.5)
+        self.assertAlmostEqual(modifiers, 25.0)
+        self.assertAlmostEqual(scores["Main-Pole"], 2.0)
+        self.assertAlmostEqual(scores["Robustness-AEMDB"], 2.0)
+        self.assertAlmostEqual(scores["Robustness-Pole"], 2.0)
+
+    def test_two_exceedances_still_cost_25_percent(self):
+        scores, modifiers, _ = self._score(
+            {"Fpubic symphysis": 5.0, "Mx lumbar": 130.0}
+        )
+        self.assertAlmostEqual(scores["Main-AEMDB"], 1.5)
+        self.assertAlmostEqual(modifiers, 25.0)
+
+    def test_values_just_below_the_limits_cost_nothing(self):
+        scores, modifiers, _ = self._score(
+            {
+                "Fpubic symphysis": 2.79,
+                "Fy lumbar": 1.99,
+                "Fz lumbar": 3.49,
+                "Mx lumbar": 119.0,
+            }
+        )
+        self.assertAlmostEqual(scores["Main-AEMDB"], 2.0)
+        self.assertAlmostEqual(modifiers, 0.0)
+
+
 class TestAddVruSheetsToDfsRebuildsTrustedInput(unittest.TestCase):
     """Regression test for the other half of the same gap:
     add_vru_sheets_to_dfs(dfs) -- the dataframe-in/dataframe-out

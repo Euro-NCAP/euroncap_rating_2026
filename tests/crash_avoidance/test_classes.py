@@ -4,10 +4,17 @@
 # Licensed under the Apache License 2.0.
 # See http://www.apache.org/licenses/LICENSE-2.0 for details.
 
+import copy
+import os
 import random
+import tempfile
 import unittest
 import importlib
+from importlib.resources import files
+
+import openpyxl
 import pandas as pd
+from openpyxl.styles import PatternFill
 from unittest.mock import patch
 from euroncap_rating_2026.crash_avoidance import robustness_layer
 from euroncap_rating_2026.crash_avoidance import matrix_processing
@@ -1522,8 +1529,6 @@ class TestCheckGeneralRequirementsRules(unittest.TestCase):
         matrix_indices = matrix_processing.get_matrix_indices(df, test_name)
         self.assertIsNotNone(matrix_indices)
         start_row = matrix_indices["start_row"]
-        if start_row > 1:
-            start_row -= 1
         df.iloc[start_row + matrix_row, matrix_indices["start_col"] + matrix_col] = (
             common.PredictionColor.RED
         )
@@ -1657,39 +1662,76 @@ class TestCheckGeneralRequirementsRules(unittest.TestCase):
         self._run(dfs, lsd, self._make_scenario_scores_df())
         self.assertTrue(self._all_zeroed(lsd["Frontal Collisions"]))
 
-    def test_fc_fails_when_cpna_day_not_green(self):
-        pred_df = self._make_prediction_df_with_red_for_test(
-            "CPNA day",
-            label_row=70,
-            matrix_n_rows=6,
-            matrix_row=0,
-            matrix_col=3,
-        )
+    # CPNA-75 at 10 km/h, read from the real template: the matrices are
+    # found by their label on the text sheet, the colour on the (bg) frame.
+    # Excel cells of the 10 km/h row: CPNA day row 74, CPNA night row 83;
+    # column G is the 75% impact location, column I the 25% one.
+
+    def _template_ped_cyc_pred(self, fills, values=None):
+        """Text and (bg) frames of "FC - Ped & Cyc pred." from the packaged
+        template, with *fills* ({cell: PredictionColor}) painted in and
+        *values* ({cell: text}) typed in."""
+        sheet = "FC - Ped & Cyc pred."
+        wb = openpyxl.load_workbook(files("data").joinpath("ca_template.xlsx"))
+        ws = wb[sheet]
+        for cell, color in fills.items():
+            r, g, b = (round(v * 255) for v in common.PREDICTION_COLOR_MAP[color])
+            ws[cell].fill = PatternFill(
+                fill_type="solid", fgColor=f"FF{r:02X}{g:02X}{b:02X}"
+            )
+        for cell, value in (values or {}).items():
+            ws[cell].value = value
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "ca.xlsx")
+            wb.save(path)
+            dfs = common.read_excel_file_to_dfs(path, load_bg_colors=True)
+        return dfs[sheet], dfs[f"{sheet} (bg)"]
+
+    def _run_with_template_ped_cyc(self, fills, values=None):
+        text_df, bg_df = self._template_ped_cyc_pred(fills, values)
+        dfs = self._make_dfs({"FC - Ped & Cyc pred.": text_df})
         lsd = self._make_loadcase_score_dict()
-        self._run(
-            self._make_dfs(),
-            lsd,
-            self._make_scenario_scores_df(),
-            pred_ped_cyc=pred_df,
-        )
+        self._run(dfs, lsd, self._make_scenario_scores_df(), pred_ped_cyc=bg_df)
+        return lsd
+
+    def test_fc_fails_when_cpna_day_10kmh_75_is_red(self):
+        lsd = self._run_with_template_ped_cyc({"G74": common.PredictionColor.RED})
         self.assertTrue(self._all_zeroed(lsd["Frontal Collisions"]))
 
-    def test_fc_fails_when_cpna_night_not_green(self):
-        pred_df = self._make_prediction_df_with_red_for_test(
-            "CPNA night",
-            label_row=79,
-            matrix_n_rows=6,
-            matrix_row=0,
-            matrix_col=3,
-        )
-        lsd = self._make_loadcase_score_dict()
-        self._run(
-            self._make_dfs(),
-            lsd,
-            self._make_scenario_scores_df(),
-            pred_ped_cyc=pred_df,
-        )
+    def test_fc_fails_when_cpna_night_10kmh_75_is_red(self):
+        lsd = self._run_with_template_ped_cyc({"G83": common.PredictionColor.RED})
         self.assertTrue(self._all_zeroed(lsd["Frontal Collisions"]))
+
+    def test_fc_passes_when_cpna_10kmh_75_is_green(self):
+        G = common.PredictionColor.GREEN
+        lsd = self._run_with_template_ped_cyc({"G74": G, "G83": G})
+        self.assertFalse(self._all_zeroed(lsd["Frontal Collisions"]))
+
+    def test_cpna_10kmh_75_na_blank_or_grey_does_not_fail_fc(self):
+        """Only an explicit Red fails: N/A, a blank cell and a Grey fill
+        keep the Frontal Collisions points."""
+        cases = {
+            "N/A": ({}, {"G74": "N/A", "G83": "N/A"}),
+            "blank": ({}, {}),
+            "grey": (
+                {
+                    "G74": common.PredictionColor.GREY,
+                    "G83": common.PredictionColor.GREY,
+                },
+                {},
+            ),
+        }
+        for name, (fills, values) in cases.items():
+            with self.subTest(name):
+                lsd = self._run_with_template_ped_cyc(fills, values)
+                self.assertFalse(self._all_zeroed(lsd["Frontal Collisions"]))
+
+    def test_cpna_10kmh_25_red_does_not_fail_fc(self):
+        """Only the 75% impact location counts, not the 25% one."""
+        G = common.PredictionColor.GREEN
+        R = common.PredictionColor.RED
+        lsd = self._run_with_template_ped_cyc({"G74": G, "I74": R, "G83": G, "I83": R})
+        self.assertFalse(self._all_zeroed(lsd["Frontal Collisions"]))
 
     def test_fc_fails_when_ccrs_leq20_not_green(self):
         pred_df = self._make_prediction_df_with_red_for_test(
@@ -2791,6 +2833,278 @@ class TestApplyCrossScenarioRobustnessRule(unittest.TestCase):
         # LDC CCFtap is NOT reduced (different stage element)
         self.assertAlmostEqual(ccftap_ldc.robustness_layer_score, 0.4375)
         self.assertAlmostEqual(ccftap_ldc.total_score, 4.9375)
+
+    # Lane Departure Collisions, Car & PTW: 7 applicable layers, 6 claimed.
+    # ELK On robustness is worth 0.25, ELK OvU and ELK OvI 0.125 each.
+    ON_LAYER = 0.25 / 7
+    OV_LAYER = 0.125 / 7
+
+    def _make_elk(self, name, layer_share, failed_layer=None, claimed=None):
+        """One ELK scenario with 6 claimed layers, minus one if a layer failed."""
+        n_passed = 5 if failed_layer else 6
+        return self._make_score(
+            name,
+            robustness_layer_score=n_passed * layer_share,
+            tested_robustness_layer=failed_layer,
+            robustness_layer_failed=failed_layer is not None,
+            n_applicable=7.0,
+            claimed_layers=claimed if claimed is not None else set(),
+            robustness_score_per_layer=layer_share,
+        )
+
+    def _merge_ov(self, ovu, ovi):
+        merged = copy.copy(ovu)
+        merged.loadcase_name = ovu.loadcase_name.replace("OvU", "Ov")
+        merged.total_score = ovu.total_score
+        test_info._merge_loadcase_score(merged, ovi)
+        return merged
+
+    def test_merge_loadcase_score_keeps_parts(self):
+        """Merging OvI into OvU sums the scores and keeps both scenarios as parts."""
+        impact = robustness_layer.RobustnessLayer.IMPACT_LOCATION
+        ovu = self._make_elk("CM ELK OvU", self.OV_LAYER, failed_layer=impact)
+        ovi = self._make_elk("CM ELK OvI", self.OV_LAYER, claimed={impact})
+        merged = self._merge_ov(ovu, ovi)
+
+        self.assertEqual(len(merged.parts), 2)
+        self.assertTrue(merged.parts[0].robustness_layer_failed)
+        self.assertIs(merged.parts[1], ovi)
+        self.assertAlmostEqual(merged.standard_score, 8.0)
+        self.assertAlmostEqual(merged.extended_score, 1.0)
+        self.assertAlmostEqual(merged.robustness_layer_score, 11 * self.OV_LAYER)
+
+    def test_ldc_cross_scenario_robustness_ptw(self):
+        """Impact location fails in CM ELK On and CM ELK OvU: CM ELK OvI loses it too."""
+        impact = robustness_layer.RobustnessLayer.IMPACT_LOCATION
+        on = self._make_elk("CM ELK On", self.ON_LAYER, failed_layer=impact)
+        ovu = self._make_elk("CM ELK OvU", self.OV_LAYER, failed_layer=impact)
+        ovi = self._make_elk("CM ELK OvI", self.OV_LAYER, claimed={impact})
+        ov = self._merge_ov(ovu, ovi)
+        total_before = ov.total_score
+        self.assertAlmostEqual(ov.robustness_layer_score, 0.196, places=3)
+
+        loadcase_dict = self._make_dict({"CM ELK On": on, "CM ELK Ov": ov})
+        test_info.apply_cross_scenario_robustness_rule(loadcase_dict)
+
+        self.assertAlmostEqual(ov.robustness_layer_score, 0.179, places=3)
+        self.assertAlmostEqual(ov.robustness_layer_score, 10 * self.OV_LAYER)
+        self.assertAlmostEqual(ovi.robustness_layer_score, 5 * self.OV_LAYER)
+        self.assertAlmostEqual(ov.total_score, total_before - self.OV_LAYER)
+        self.assertAlmostEqual(on.robustness_layer_score, 5 * self.ON_LAYER)
+
+    def test_ldc_cross_scenario_robustness_single_failure(self):
+        """Impact location fails in CM ELK On only: no other ELK scenario changes."""
+        impact = robustness_layer.RobustnessLayer.IMPACT_LOCATION
+        on = self._make_elk("CM ELK On", self.ON_LAYER, failed_layer=impact)
+        ovu = self._make_elk("CM ELK OvU", self.OV_LAYER, claimed={impact})
+        ovi = self._make_elk("CM ELK OvI", self.OV_LAYER, claimed={impact})
+        ov = self._merge_ov(ovu, ovi)
+
+        loadcase_dict = self._make_dict({"CM ELK On": on, "CM ELK Ov": ov})
+        test_info.apply_cross_scenario_robustness_rule(loadcase_dict)
+
+        self.assertAlmostEqual(ov.robustness_layer_score, 12 * self.OV_LAYER)
+        self.assertAlmostEqual(on.robustness_layer_score, 5 * self.ON_LAYER)
+
+    def test_ldc_cross_scenario_counts_ovu_and_ovi_separately(self):
+        """Impact location fails in CC ELK OvU and CC ELK OvI: CC ELK On loses it."""
+        impact = robustness_layer.RobustnessLayer.IMPACT_LOCATION
+        on = self._make_elk("CC ELK On", self.ON_LAYER, claimed={impact})
+        ovu = self._make_elk("CC ELK OvU", self.OV_LAYER, failed_layer=impact)
+        ovi = self._make_elk("CC ELK OvI", self.OV_LAYER, failed_layer=impact)
+        ov = self._merge_ov(ovu, ovi)
+        on_total_before = on.total_score
+
+        loadcase_dict = self._make_dict({"CC ELK On": on, "CC ELK Ov": ov})
+        test_info.apply_cross_scenario_robustness_rule(loadcase_dict)
+
+        self.assertAlmostEqual(on.robustness_layer_score, 5 * self.ON_LAYER)
+        self.assertAlmostEqual(on.total_score, on_total_before - self.ON_LAYER)
+        self.assertAlmostEqual(ov.robustness_layer_score, 10 * self.OV_LAYER)
+
+    # Frontal Collisions, Pedestrian & Bicyclist: a synthetic count of 8
+    # applicable layers per scenario (the tests do not depend on the real
+    # per-scenario count). A night variant carries no robustness points of
+    # its own.
+    FC_N_APPLICABLE = 8.0
+
+    def _fc_layer(self, name):
+        total = data_model.TOTAL_SCORES[name]["Robustness"] or 0.0
+        return total / self.FC_N_APPLICABLE
+
+    def _make_fc(self, name, claimed, failed_layer=None):
+        """One FC scenario; a failed tested layer is already taken off."""
+        layer_share = self._fc_layer(name)
+        n_passed = len(claimed) - (1 if failed_layer else 0)
+        return self._make_score(
+            name,
+            robustness_layer_score=n_passed * layer_share,
+            tested_robustness_layer=failed_layer,
+            robustness_layer_failed=failed_layer is not None,
+            n_applicable=self.FC_N_APPLICABLE,
+            claimed_layers=set(claimed),
+            robustness_score_per_layer=layer_share,
+        )
+
+    def _merge_fc(self, merged_name, first, second):
+        merged = copy.copy(first)
+        merged.loadcase_name = merged_name
+        test_info._merge_loadcase_score(merged, second)
+        merged.total_score = (
+            merged.standard_score
+            + merged.extended_score
+            + merged.robustness_layer_score
+        )
+        return merged
+
+    def test_fc_cross_scenario_counts_merged_parts_separately(self):
+        """Speed fails in CPTAfo&no and CPNA night: every pedestrian scenario
+        claiming Speed loses it; CPLA, where Speed is N/A, is untouched."""
+        speed = robustness_layer.RobustnessLayer.SPEED
+        driver = robustness_layer.RobustnessLayer.DRIVER_INPUT_PRE_CRASH
+        with_speed = {speed, driver}
+        cpla = self._merge_fc(
+            "CPLA",
+            self._make_fc("CPLA day", {driver}),
+            self._make_fc("CPLA night", {driver}),
+        )
+        cpta = self._merge_fc(
+            "CPTA",
+            self._make_fc("CPTAfs & CPTAns", with_speed),
+            self._make_fc("CPTAfo & CPTAno", with_speed, failed_layer=speed),
+        )
+        cpna = self._merge_fc(
+            "CPNA",
+            self._make_fc("CPNA day", with_speed),
+            self._make_fc("CPNA night", with_speed, failed_layer=speed),
+        )
+        cpfa = self._merge_fc(
+            "CPFA",
+            self._make_fc("CPFA day", with_speed),
+            self._make_fc("CPFA night", with_speed),
+        )
+        cpnco = self._merge_fc(
+            "CPNCO",
+            self._make_fc("CPNCO day", with_speed),
+            self._make_fc("CPNCO night", with_speed),
+        )
+        cbna = self._make_fc("CBNA", with_speed)
+        scores = {
+            "CPLA": cpla,
+            "CPTA": cpta,
+            "CPNA": cpna,
+            "CPFA": cpfa,
+            "CPNCO": cpnco,
+            "CBNA": cbna,
+        }
+        before = {
+            name: (s.robustness_layer_score, s.total_score)
+            for name, s in scores.items()
+        }
+
+        test_info.apply_cross_scenario_robustness_rule(self._make_dict(scores))
+
+        cpta_layer = self._fc_layer("CPTAfs & CPTAns")
+        expected_loss = {
+            "CPLA": 0.0,
+            "CPTA": cpta_layer,
+            "CPNA": self._fc_layer("CPNA day"),
+            "CPFA": self._fc_layer("CPFA day"),
+            "CPNCO": self._fc_layer("CPNCO day"),
+            "CBNA": 0.0,
+        }
+        for name, loss in expected_loss.items():
+            rob_before, total_before = before[name]
+            with self.subTest(scenario=name):
+                self.assertAlmostEqual(
+                    scores[name].robustness_layer_score, rob_before - loss
+                )
+                self.assertAlmostEqual(scores[name].total_score, total_before - loss)
+        # The fs&ns cluster loses Speed; fo&no already failed it.
+        self.assertAlmostEqual(cpta.parts[0].robustness_layer_score, cpta_layer)
+        self.assertAlmostEqual(cpta.parts[1].robustness_layer_score, cpta_layer)
+
+    def test_fc_cross_scenario_includes_cbla(self):
+        """Driver input pre-crash fails in CBLA and CBNA: every bicyclist
+        scenario loses it, both CBTA clusters included."""
+        driver = robustness_layer.RobustnessLayer.DRIVER_INPUT_PRE_CRASH
+        speed = robustness_layer.RobustnessLayer.SPEED
+        cbla = self._make_fc("CBLA", {driver}, failed_layer=driver)
+        cbna = self._make_fc("CBNA", {driver, speed}, failed_layer=driver)
+        cbta = self._merge_fc(
+            "CBTA",
+            self._make_fc("CBTAfs & CBTAns", {driver, speed}),
+            self._make_fc("CBTAfo & CBTAno", {driver, speed}),
+        )
+        cbfa = self._make_fc("CBFA", {driver, speed})
+        cbnao = self._make_fc("CBNAO", {driver, speed})
+        cpna = self._merge_fc(
+            "CPNA",
+            self._make_fc("CPNA day", {driver, speed}),
+            self._make_fc("CPNA night", {driver, speed}),
+        )
+        cpna_before = cpna.robustness_layer_score
+        cbta_before = cbta.total_score
+
+        test_info.apply_cross_scenario_robustness_rule(
+            self._make_dict(
+                {
+                    "CBLA": cbla,
+                    "CBNA": cbna,
+                    "CBTA": cbta,
+                    "CBFA": cbfa,
+                    "CBNAO": cbnao,
+                    "CPNA": cpna,
+                }
+            )
+        )
+
+        cbta_layer = self._fc_layer("CBTAfs & CBTAns")
+        self.assertAlmostEqual(cbta.parts[0].robustness_layer_score, cbta_layer)
+        self.assertAlmostEqual(cbta.parts[1].robustness_layer_score, cbta_layer)
+        self.assertAlmostEqual(cbta.robustness_layer_score, 2 * cbta_layer)
+        self.assertAlmostEqual(cbta.total_score, cbta_before - 2 * cbta_layer)
+        self.assertAlmostEqual(cbfa.robustness_layer_score, self._fc_layer("CBFA"))
+        self.assertAlmostEqual(cbnao.robustness_layer_score, self._fc_layer("CBNAO"))
+        # Already failed on their own tested layer: no second reduction.
+        self.assertAlmostEqual(cbla.robustness_layer_score, 0.0)
+        self.assertAlmostEqual(cbna.robustness_layer_score, self._fc_layer("CBNA"))
+        # Other collision partner: unchanged.
+        self.assertAlmostEqual(cpna.robustness_layer_score, cpna_before)
+
+    def test_every_robustness_scenario_has_a_collision_partner(self):
+        """Every scenario with robustness points is covered by the
+        cross-scenario rule (ELK RE has no collision partner), and every
+        merged key counts its parts separately."""
+        for name, totals in data_model.TOTAL_SCORES.items():
+            if not totals.get("Robustness") or name == "ELK RE":
+                continue
+            key = data_model.SUBTEST_TO_TEST_DICT.get(name, name)
+            with self.subTest(scenario=name):
+                self.assertIn(key, data_model.SUBTEST_TO_COLLISION_PARTNER)
+        for merged_key in set(data_model.SUBTEST_TO_TEST_DICT.values()):
+            with self.subTest(merged=merged_key):
+                self.assertIn(merged_key, data_model.SEPARATE_SCENARIO_MERGES)
+
+    def test_speed_cannot_be_claimed_where_not_applicable(self):
+        """Appendix A: Speed is N/A for CPLA and CBLA, so the template offers
+        no input there and the cross-scenario rule can never take it away."""
+        sheet = "FC - Ped & Cyc robust. pred."
+        wb = openpyxl.load_workbook(files("data").joinpath("ca_template.xlsx"))
+        ws = wb[sheet]
+        required = common.get_required_dropdown_coordinates(ws)
+        header = {cell.value: cell.column_letter for cell in ws[1]}
+        speed_row = next(
+            row[0].row
+            for row in ws.iter_rows(min_col=2, max_col=2)
+            if row[0].value == robustness_layer.RobustnessLayer.SPEED.value
+        )
+        for scenario in ("CPLA", "CBLA"):
+            with self.subTest(scenario=scenario):
+                self.assertNotIn(f"{header[scenario]}{speed_row}", required)
+        for scenario in ("CPTA", "CPNA", "CPFA", "CPNCO", "CBTA", "CBNA"):
+            with self.subTest(scenario=scenario):
+                self.assertIn(f"{header[scenario]}{speed_row}", required)
 
 
 class TestRobustnessVerificationConditionTable(unittest.TestCase):

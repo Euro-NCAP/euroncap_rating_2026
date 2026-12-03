@@ -179,10 +179,36 @@ STANDARD_RANGE_VERIFICATION_TEST_NUM = {
 }
 
 COLLISION_PARTNER = {
-    "car": ["CCRs", "CCRm", "CCRb", "CCFhos", "CCFhol", "CCFtap", "CCCscp"],
-    "PTW": ["CMRs", "CMRb", "CMFtap", "CMCscp"],
+    "car": [
+        "CCRs",
+        "CCRm",
+        "CCRb",
+        "CCFhos",
+        "CCFhol",
+        "CCFtap",
+        "CCCscp",
+        "CC ELK On",
+        "CC ELK Ov",
+    ],
+    "PTW": ["CMRs", "CMRb", "CMFtap", "CMCscp", "CM ELK On", "CM ELK Ov"],
     "pedestrian": ["CPNA", "CPFA", "CPLA", "CPNCO", "CPTA"],
-    "bicyclist": ["CBNA", "CBFA", "CBNAO", "CBTA"],
+    "bicyclist": ["CBLA", "CBNA", "CBFA", "CBNAO", "CBTA"],
+}
+
+# Merged scenario keys whose parts are distinct protocol scenarios for the
+# cross-scenario robustness rule (CA FC 4.2.2 and LDC 4.2.2): FC 4.2.1 lists
+# the day and night variants and the two CPTA/CBTA clusters, and LDC 4.2.1
+# lists ELK OvU and ELK OvI, as separate scenarios, so each part counts and is
+# reduced on its own.
+SEPARATE_SCENARIO_MERGES = {
+    "CPLA",
+    "CPNA",
+    "CPFA",
+    "CPNCO",
+    "CPTA",
+    "CBTA",
+    "CC ELK Ov",
+    "CM ELK Ov",
 }
 
 SUBTEST_TO_COLLISION_PARTNER = {
@@ -591,7 +617,7 @@ SCORE_FROM_VERIFICATION_TEST_OUTCOME = {
             5: {5: 100, 4: 80, 3: 0, 2: 0, 1: 0, 0: 0},
             4: {4: 100, 3: 75, 2: 0, 1: 0, 0: 0},
             3: {3: 100, 2: 67, 1: 0, 0: 0},
-            2: {2: 100, 1: 50, 0: 0},
+            2: {2: 100, 1: 0, 0: 0},
             1: {1: 100, 0: 0},
             0: {0: 100},
         },
@@ -880,21 +906,24 @@ def get_score_parameter_for_test(test_name: str) -> str:
 
 def get_test_point_df_from_verification_df(df_verification, sheet_name):
     """
-    Returns a DataFrame with test points, filtering out the 'General requirements' header.
-    The header row and content start row depend on the sheet_name.
+    Returns a DataFrame with test points, filtering out the requirement rows above them.
+    The header row is the first row whose first column is "Scenario".
 
     Args:
         df_verification: The input DataFrame (as read from Excel, with all rows).
-        sheet_name: The name of the sheet.
+        sheet_name: The sheet prefix, used only in the error message.
 
     Returns:
         A DataFrame with the correct header and content rows.
     """
 
-    if "single veh" in sheet_name.lower():
-        header_row = 4
-    else:
-        header_row = 2
+    # The header sits below the requirement rows (General requirements,
+    # Driveability, Blind Spot Monitoring, ...), whose number differs per sheet.
+    first_column = df_verification.iloc[:, 0]
+    header_rows = first_column.index[first_column == "Scenario"]
+    if len(header_rows) == 0:
+        raise ValueError(f"No 'Scenario' header row found in '{sheet_name} verif.'.")
+    header_row = df_verification.index.get_loc(header_rows[0])
 
     # Set header and slice content
     header = df_verification.iloc[header_row]

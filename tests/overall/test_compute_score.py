@@ -703,6 +703,80 @@ class TestComputeStarRating(unittest.TestCase):
             self.assertEqual(result, 1.0)
 
 
+class TestCompensationStarLevel(unittest.TestCase):
+    """Compensation (Overall Assessment 2.1.2) aims for the highest star level."""
+
+    def _star_rating(self, sd, ca, cp, pc, year):
+        stage_df = pd.DataFrame(
+            {
+                "Stage": [
+                    "Safe Driving",
+                    "Crash Avoidance",
+                    "Crash Protection",
+                    "Post-Crash",
+                ],
+                "Score": [float(sd), float(ca), float(cp), float(pc)],
+            }
+        )
+        input_parameters_df = pd.DataFrame(
+            {"Stage": ["All"], "Parameter": ["Year of the test"], "Value": [year]}
+        )
+        with patch.object(
+            common, "create_param_dict_from_input_parameters"
+        ) as mock_param:
+            mock_param.return_value = {"All": {"Year of the test": year}}
+            return compute_star_rating(
+                stage_df, input_parameters_df, four_star_capping=False
+            )
+
+    def test_compensation_reaches_higher_star_level(self):
+        """Compensation moves points to reach the highest star level.
+
+        SD=75, CA=85, CP=96: moving 5 points CA->SD gives 80/80/96 (5 stars).
+        The most balanced transfer, CP->CA 5 (75/90/91), leaves SD at 4 stars.
+        """
+        self.assertEqual(self._star_rating(75, 85, 96, 90, 2028), 5.0)
+
+    def test_compensation_reaches_higher_star_level_on_balance_tie(self):
+        """Two transfers equally balanced: the one reaching 5 stars wins."""
+        self.assertEqual(self._star_rating(75, 85, 95, 90, 2028), 5.0)
+
+    def test_compensation_reaches_one_star_from_zero(self):
+        """35/45/55: moving 5 points CA->SD gives 40/40/55, 1 star not 0."""
+        self.assertEqual(self._star_rating(35, 45, 55, 90, 2028), 1.0)
+
+    def test_compensation_reaches_higher_star_level_2026_offsets(self):
+        """2026 offsets: SD=55, CA=75, CP=96 adjust to 75/85/96 -> 5 stars."""
+        self.assertEqual(self._star_rating(55, 75, 96, 90, 2026), 5.0)
+
+    def test_compensation_not_used_beyond_five_points(self):
+        """SD=74 needs 6 points to reach 80: stays 4 stars."""
+        self.assertEqual(self._star_rating(74, 90, 96, 90, 2028), 4.0)
+
+    def _best_compensation_log(self, sd, ca, cp, year):
+        with self.assertLogs(
+            "euroncap_rating_2026.overall.compute_score", level="INFO"
+        ) as logs:
+            self._star_rating(sd, ca, cp, 90, year)
+        return [m for m in logs.output if "Best compensation" in m][0]
+
+    def test_no_compensation_when_no_higher_star_level(self):
+        """74/90/96: no transfer reaches 5 stars, so none is applied.
+
+        The most balanced transfer at the same level (CA->SD, CP->CA) must
+        not be applied either: compensation is only for a higher star level.
+        """
+        self.assertIn(
+            "sd_to_ca=0, ca_to_cp=0", self._best_compensation_log(74, 90, 96, 2028)
+        )
+
+    def test_compensation_applied_when_higher_star_level(self):
+        """75/85/96: CA->SD 5 reaches 5 stars and is applied."""
+        self.assertIn(
+            "sd_to_ca=5, ca_to_cp=0", self._best_compensation_log(75, 85, 96, 2028)
+        )
+
+
 class TestCalculateScore(unittest.TestCase):
     """Tests for the calculate_score(dfs) dataframe-in/dataframe-out entrypoint."""
 

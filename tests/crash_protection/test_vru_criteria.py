@@ -14,7 +14,7 @@ class TestVRUCriteria(unittest.TestCase):
     """
     Tests for VRU_CRITERIA type, which uses 10% relative tolerance instead of fixed interval_step / 4.
 
-    VRU criteria are used for Vulnerable Road User test points (headform and legform impacts).
+    VRU criteria are used for the Vulnerable Road User headform test points.
     They differ from standard criteria in their "In Tolerance" logic for prediction checking.
     """
 
@@ -314,6 +314,62 @@ class TestVRUCriteria(unittest.TestCase):
         self.assertAlmostEqual(
             high_tolerance / low_tolerance, high_threshold / low_threshold, places=3
         )
+
+
+class TestLegformStandardTolerance(unittest.TestCase):
+    """Legform rows read back from the sheet keep the standard tolerance.
+
+    Only headform rows get the 10 % VRU tolerance; Euro NCAP agreed that the
+    legform uses the standard interval_step / 4 tolerance.
+    """
+
+    @staticmethod
+    def _tibia_row(value):
+        return pd.Series(
+            {
+                "Criteria": "Bending moment, T1",
+                "HPL": 275.0,
+                "LPL": 320.0,
+                "Value": value,
+                "OEM Prediction": "Green",
+            }
+        )
+
+    def test_legform_rows_are_not_vru_criteria(self):
+        for dummy_name in ("aPLI", "Upper legform"):
+            criteria = Criteria.get_criteria_from_row(
+                self._tibia_row(280.0), dummy_name=dummy_name
+            )
+            self.assertEqual(criteria.criteria_type, CriteriaType.CRITERIA)
+
+    def test_predicted_green_tibia_uses_standard_tolerance(self):
+        # Bands: green < 275, yellow < 290, orange < 305; tolerance 3.75.
+        # The 10 % VRU tolerance would accept all three values as green.
+        for value, expected in (
+            (280.0, "yellow"),
+            (290.0, "orange"),
+            (300.0, "orange"),
+        ):
+            criteria = Criteria.get_criteria_from_row(
+                self._tibia_row(value), dummy_name="aPLI"
+            )
+            self.assertEqual(criteria.prediction_result, "Incorrect", msg=value)
+            self.assertEqual(criteria.color, expected, msg=value)
+
+    def test_headform_rows_keep_vru_tolerance(self):
+        row = pd.Series(
+            {
+                "Criteria": "HIC15",
+                "HPL": 650.0,
+                "LPL": 1700.0,
+                "Value": 700.0,
+                "OEM Prediction": "Green",
+            }
+        )
+        criteria = Criteria.get_criteria_from_row(row, dummy_name="Adult Headform")
+        self.assertEqual(criteria.criteria_type, CriteriaType.VRU_CRITERIA)
+        self.assertEqual(criteria.prediction_result, "In Tolerance")
+        self.assertEqual(criteria.color, "green")
 
 
 if __name__ == "__main__":

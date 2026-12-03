@@ -492,10 +492,12 @@ def find_consistency_findings(
     declares: the missing required inputs
     (find_missing_required_inputs) plus every report-only prediction-rule
     violation (consistency.find_prediction_inconsistencies --
-    no_prediction_provided). Each finding says which rule produced it in
-    ``check`` (common.CHECK_*). Same scope convention and error behaviour
-    as find_missing_required_inputs: ValueError for an undeclared scope,
-    common.TemplateIntegrityError for structural problems."""
+    no_prediction_provided, apli_rows_mismatch; and
+    consistency.find_rear_torso_angle_findings -- rear_torso_angle). Each
+    finding says which rule produced it in ``check`` (common.CHECK_*). Same
+    scope convention and error behaviour as find_missing_required_inputs:
+    ValueError for an undeclared scope, common.TemplateIntegrityError for
+    structural problems."""
     findings = find_missing_required_inputs(wb, stage_element, stage_subelement)
     findings.extend(
         consistency.find_prediction_inconsistencies(wb, stage_element, stage_subelement)

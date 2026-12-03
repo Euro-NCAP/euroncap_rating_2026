@@ -6,6 +6,152 @@ follow the package version in `pyproject.toml`, which every command stamps into
 the workbooks it writes (a patch mismatch warns, a minor or major mismatch
 rejects the file).
 
+## [5.4.11] — 2026-12-03
+
+### Added
+
+- Safe driving: a `Verification step` column (`Initial` / `Follow-up`) in
+  `VA - ACC verif.`, right before `OEM Prediction`, following the Vehicle
+  Assistance test selection. In CCRs straight/curved, CCRm, CMRs
+  straight/curved and CMRm, per target speed and impact location, the highest
+  Green speed, the highest Orange speed and one random other predicted speed
+  are `Initial`; the rest are `Follow-up`. Every row of the other ACC scenarios
+  is `Initial`. Preprocessing with selected test points copies their step and
+  never draws one. New public helpers in `safe_driving.acc_performance`:
+  `assign_verification_steps` (the draw) and `acc_follow_up_requests` (the
+  next lower predicted speed to test after a missed prediction). Scores do not
+  change; files without the column work as before. The new column moves the
+  `Value` column of `VA - ACC verif.` one column to the right.
+- Crash avoidance (Euro NCAP): the LSC verification-test order (LSC §4.2).
+  `LSC - Car & PTW verif.` and `LSC - Ped & Cyc verif.` get a
+  `Verification step` column (`Initial` / `Follow-up`) right before
+  `OEM Prediction`. `Initial` is the lowest claimed speed for Car & PTW,
+  1.00 m and 2.00 m for CPMRCm, 25 % and 75 % for CPMRCs and CPMFC, the lowest
+  and highest speed in every d for CBNAO SfS and the four corners for CBDA.
+  Corner Cases are never in the order. Preprocessing with selected test
+  points copies their step and never draws one. New public helpers in
+  `crash_avoidance.test_info`: `assign_lsc_verification_steps`,
+  `lsc_follow_up_requests` (the rows a result asks to test next, with the row
+  that asks and why), `lsc_considered_failed` and
+  `lsc_verification_row_colour`. `add_verification_sheets_to_dfs` and
+  `calculate_score` take an optional `protocol`; other protocols get no step
+  column and score as before.
+- Crash protection: new consistency check `apli_rows_mismatch`. The
+  `aPLI - Femur` and `aPLI - Knee & Tibia` rows of `CP - VRU Prediction` must
+  carry the same prediction at every grid point, since one aPLI impact
+  measures both regions. Each differing grid point is reported once, on the
+  Femur cell, with both cells and their values in the message.
+
+### Changed
+
+- Crash avoidance (Euro NCAP): in LSC Car & PTW, once a speed fails (impact),
+  every higher claimed speed is considered failed and scores Red, whatever its
+  Value or prediction (LSC §4.2). Corner Cases are never affected. It applies
+  only to sheets that carry the `Verification step` column, so files
+  preprocessed by earlier versions score as before. Scoring change: Car & PTW
+  scores with a failure below a claimed speed go down.
+- Safe driving: the `OM - Seatbelt usage verif.` sheet always lists every rear
+  seat, Seat 4 to Seat 9, like the Euro NCAP Lab Assessment Sheet, whatever
+  "Number of rear seats" says. Seat rows take PASS, FAIL or N/A (dropdown); N/A
+  means the seat does not exist, so it scores 0 with a Max score of 0 and the
+  5 Rear seat occupancy points are shared by the other seats. A blank seat is
+  an existing seat not yet assessed. Files preprocessed by earlier versions,
+  which list only the seats from "Number of rear seats", score as before: the
+  seats they do not carry are added as N/A.
+- Crash avoidance: `LDC - Car & PTW verif.` gets a `Blind Spot Monitoring`
+  row (PASS / FAIL) right below General requirements, as in the LDC Lab
+  Assessment Sheet. An orange (BSM) cell in the ELK overtaking Extended Range
+  (CC/CM ELK OvU, OvI) now scores 0.5 only when that row is PASS, and 0 when
+  it is FAIL or blank (LDC §5.1, §5.3.2). The new row moves the Car & PTW
+  header down one row. Files without the row score as before. Scoring change:
+  in a newly generated file, orange overtaking cells score 0 until BSM is
+  filled in.
+
+### Fixed
+
+- Overall: the compensation between Safe Driving, Crash Avoidance and Crash
+  Protection (Overall Assessment §2.1.2, at most 5 points to an adjacent
+  stage) now picks the transfer that reaches the highest star level, and only
+  among those the most balanced one. When no transfer gives a higher star
+  level, no compensation is applied. It used to pick the most balanced
+  transfer whatever its star level, so SD 75, CA 85, CP 96 (2028) rated 4
+  stars instead of 5. Some vehicles gain one star; none lose one.
+- Crash protection: the far side pelvis / lumbar modifier (Side Impact
+  §4.2.3) now applies to the Main-AEMDB and Main-Pole load cases. Fpubic
+  symphysis ≥ 2.8 kN, Fy lumbar ≥ 2.0 kN, Fz lumbar ≥ 3.5 kN or Mx lumbar
+  ≥ 120 Nm costs 25% of the load case's maximum score, once however many are
+  exceeded, and shows as 25 in the `Modifiers` cell of the load case's Head
+  row.
+  Robustness load cases take no modifiers. New public helper
+  `crash_protection.measurement.total_modifier` (modifiers of a body region,
+  far side pelvis / lumbar ones counted once). Scoring change: far side main
+  load cases with an exceeded value lose 25% of their maximum score.
+- Crash avoidance: the Lane Departure Collisions cross-scenario robustness
+  rule (§4.2.2) now covers the ELK scenarios. A robustness layer that fails in
+  two ELK scenarios of the same collision partner (car or PTW) fails in every
+  ELK scenario of that partner that claims it, and ELK OvU and ELK OvI count
+  as separate scenarios. ELK was skipped before, and only OvU's result was
+  kept for ELK Ov. Scoring change: affected LDC Car & PTW robustness scores go
+  down.
+- Crash avoidance: the Frontal Collisions cross-scenario robustness rule
+  (§4.2.2) now counts the day and night variants of CPLA, CPNA, CPFA and CPNCO
+  and the two CPTA and CBTA clusters as separate scenarios, and covers CBLA.
+  Before, only the first part of each pair was counted and reduced, and CBLA
+  was skipped. A layer is still only taken away where it is applicable and
+  claimed. Scoring change: affected FC Pedestrian & Bicyclist robustness
+  scores go down.
+- Crash avoidance: a Self-claim Standard Range with 2 verification tests and
+  1 passed now scores 0%, as in the §5.3.4 table of the Frontal Collisions
+  and Lane Departure Collisions protocols. It scored 50%, the Virtual
+  Testing value. Scoring change: affected Frontal and Lane Departure
+  Collisions scenarios lose their Standard Range points, and with them the
+  untested claimed robustness layers where the Standard prediction was full
+  (50% of it used to meet the 50% robustness gate).
+- Crash avoidance: the Frontal Collisions general requirement on CPNA-75 at
+  10 km/h now runs. If the CPNA day or CPNA night prediction at 10 km/h, 75%
+  impact location, is Red, all Frontal Collisions scores are 0. N/A or a
+  blank cell does not fail. The check never found the CPNA matrices before,
+  and pointed at the 25% column. Scoring change: files with a Red prediction
+  in either cell lose their Frontal Collisions points.
+- Crash protection: the VRU headform maximum points count every grid point
+  once, A-pillar points included, as in VRU Impact §4.4.2 ("a maximum total
+  amount of points equal to the number of grid points"). A green-40 point
+  counted 3 and a green-30 point 2 in the maximum. The 3/2/1 A-pillar weights
+  still apply to the points scored. Scoring change: with green-40 or green-30
+  A-pillar points, the headform percentage rises and the split of the 10
+  headform points over the Child, Adult and Cyclist regions changes, along
+  with the region `max_points` headform KPI.
+- Crash avoidance: a Lane Departure Collisions scenario earns Extended Range
+  points only when its Standard Range scored at least 25% of the Standard
+  total (LDC §5.3.2), checked per scenario. Scoring change: LDC scenarios
+  below 25% Standard lose their Extended points.
+- Crash avoidance: AEB declared on the CBLA 50 and 60 km/h rows at Target
+  speed 20 km/h no longer removes those rows. They are separate test points
+  from the 15 km/h rows at the same VUT speed, so they stay in the matrix and
+  can be drawn and scored (as FCW declared as AEB). The 15 km/h rows keep
+  their usual standard range. CPLA still collapses its duplicate rows. A
+  prediction frame from an earlier version that already lost these CBLA
+  rows still gets a matching report grid. Scoring change: CBLA tests that
+  declared AEB on these rows get different test points.
+- Crash protection: the aPLI Femur and Knee & Tibia region scores now take
+  the worst criterion per grid point and average over the grid points (VRU
+  Impact §4.4.4), also on the legform sheet `crash_protection preprocess`
+  writes, where all points share one seat group. Before, that layout scored
+  each region as its single worst grid point. Sheets with one seat group per
+  grid point score as before.
+- Safe driving: the scored `OM - Occ. presence verif.` sheet keeps every
+  Element label, as the preprocessed sheet does. With Child left behind
+  Warning only and Child enters unlocked vehicle on rear seats only, the first
+  CEUV row ("Rear Seat - Warning") lost its label, so a sheet written back
+  from a scored one scored CEUV blank instead of 0.5. A sheet already missing
+  that label gets it back on the next scoring and scores again from the one
+  after.
+- Crash avoidance: in CCFhos and CCFhol, the Green speed-reduction band ends
+  at 35 km/h for VUT speeds of 40 km/h and above (Frontal Collisions §5.2,
+  Figure 5-2). Before, it ended at 30 km/h at every VUT speed, so a 30 to
+  35 km/h reduction at 40 km/h or more was Red instead of Green. Scoring
+  change: such points now score and verify as Green. VUT 30 km/h is unchanged.
+
 ## [5.4.10] — 2026-11-06
 
 ### Added

@@ -21,10 +21,10 @@ follow-up if this mechanism is generalized further:
     template's placeholder rows. Its row structure is not static:
     seatbelt_usage.py's
     update_scenario_scores_with_rear_seats replaces the single "Rear seat
-    occupancy" placeholder row with one row per rear seat (2-6 rows,
-    depending on the OEM's own "Number of rear seats" input parameter, with
-    a "Max score" that is itself computed as 5 / num_rear_seats, not a fixed
-    reference value); speed_assistance.py's
+    occupancy" placeholder row with one row per rear seat (Seat 4 to Seat 9,
+    with a "Max score" that compute-score sets from the seats assessed N/A,
+    not a fixed reference value; files preprocessed by earlier versions
+    carry only the seats from "Number of rear seats"); speed_assistance.py's
     update_scenario_scores_with_scf_intelligent_row and acc_performance.py's
     update_scenario_scores_autoresume_value likewise fill in a dynamic
     "Scenario" label post-preprocess. This reshaping is part of normal,

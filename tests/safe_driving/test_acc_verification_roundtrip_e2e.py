@@ -159,10 +159,30 @@ class TestAccMatrixRoundTrip(unittest.TestCase):
         blank top header over the matrix columns and the interior header."""
         ws = openpyxl.load_workbook(self.report_file)["VA - ACC verif."]
         self.assertEqual(
-            [ws.cell(1, c).value for c in range(1, 11)],
-            ["Category", "Scenario", None, None, None, None, None, None, None, "Value"],
+            [ws.cell(1, c).value for c in range(1, 12)],
+            ["Category", "Scenario"] + [None] * 8 + ["Value"],
         )
         self.assertEqual(self._interior_header_row(ws), 9)
+
+    def test_report_carries_the_verification_step_before_the_prediction(self):
+        ws = openpyxl.load_workbook(self.report_file)["VA - ACC verif."]
+        header_row = self._interior_header_row(ws)
+        header = [c.value for c in ws[header_row]]
+        step_col = header.index(acc_performance.VERIFICATION_STEP_COLUMN)
+        self.assertEqual(step_col + 1, header.index("OEM Prediction"))
+        steps = {
+            ws.cell(row, step_col + 1).value
+            for row in range(header_row + 1, ws.max_row + 1)
+            if ws.cell(row, 3).value in CASES
+        }
+        self.assertTrue(steps)
+        self.assertLessEqual(
+            steps,
+            {
+                acc_performance.VERIFICATION_STEP_INITIAL,
+                acc_performance.VERIFICATION_STEP_FOLLOW_UP,
+            },
+        )
 
 
 if __name__ == "__main__":

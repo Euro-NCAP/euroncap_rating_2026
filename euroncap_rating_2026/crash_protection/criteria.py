@@ -510,6 +510,8 @@ class Criteria(BaseModel):
             logger.debug(f"Test point {test_point}")
         prediction = None
 
+        # Only headform rows get the 10 % VRU tolerance. Legform rows (aPLI,
+        # Upper legform) keep the standard tolerance by agreement with Euro NCAP.
         if dummy_name in ("Adult Headform", "Child Headform"):
             criteria_type = CriteriaType.VRU_CRITERIA
         elif not pd.isna(row["LPL"]) and not pd.isna(row["HPL"]):

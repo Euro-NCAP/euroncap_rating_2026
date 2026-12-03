@@ -11,13 +11,18 @@ One rule on "Input parameters":
 - rear_torso_angle: the second-row torso angle must be a number and the
   third-row one a number or "N/A" (see find_rear_torso_angle_findings).
 
-One rule on "CP - VRU Prediction":
+Two rules on "CP - VRU Prediction":
 
 - no_prediction_provided: the Headforms/Upper legform/aPLI sections have no
   per-cell required-input check (the OEM fills only the cells matching the
   car's layout and its own prediction),
   so nothing else guarantees the OEM entered *any* prediction there. This
   rule reports a section that is entirely untouched (every cell GREY).
+
+- apli_rows_mismatch: the aPLI - Femur and aPLI - Knee & Tibia rows must
+  carry identical predictions at every grid point (Euro NCAP decision: one
+  physical aPLI impact measures both regions). One finding per differing
+  grid point, naming both cells.
 
 There is deliberately no legform T/ST/SA symmetry rule: Euro NCAP accepts
 asymmetric legform predictions.
@@ -26,6 +31,7 @@ asymmetric legform predictions.
 import logging
 
 import numpy as np
+from openpyxl.utils import get_column_letter
 
 from euroncap_rating_2026 import common
 from euroncap_rating_2026.crash_protection import vru_processing
@@ -112,12 +118,63 @@ def _no_prediction_finding(
     )
 
 
+def _grid_point_label(df, j: int) -> str:
+    """Grid-point label (L+0, L-2, ...) of legform matrix column j, read from
+    the header row above the Upper legform row; the worksheet column letter
+    when that header cell is not a number."""
+    header = df.iloc[vru_processing.LEGFORMS_START_ROW_INDEX + 1, 4 + j]
+    try:
+        return f"L{int(float(header)):+d}"
+    except (TypeError, ValueError):
+        return get_column_letter(5 + j)
+
+
+def _shown(color) -> str:
+    if color == vru_processing.VruPredictionColor.GREY:
+        return "empty"
+    return color.value.upper()
+
+
+def _apli_rows_mismatch_findings(df, legform_matrix) -> list:
+    """One apli_rows_mismatch finding per grid point where the aPLI - Femur
+    and aPLI - Knee & Tibia rows differ. One physical aPLI impact measures
+    both regions, so Euro NCAP requires both rows to carry the same
+    prediction. The finding is anchored on the Femur cell and names both."""
+    femur_row, knee_tibia_row = _legform_row(1), _legform_row(2)
+    findings = []
+    for j, (femur, knee_tibia) in enumerate(zip(legform_matrix[1], legform_matrix[2])):
+        if femur == knee_tibia:
+            continue
+        column = get_column_letter(5 + j)
+        point = _grid_point_label(df, j)
+        findings.append(
+            common.ConsistencyFinding(
+                sheet=VRU_PREDICTION_SHEET,
+                column=column,
+                cell=f"{column}{femur_row}",
+                row_identity={
+                    "Section": "aPLI - Femur / aPLI - Knee & Tibia (Leg Impact)",
+                    "Grid point": point,
+                },
+                check=common.CHECK_APLI_ROWS_MISMATCH,
+                message=(
+                    f"{VRU_PREDICTION_SHEET} — aPLI grid point {point}: "
+                    f"aPLI - Femur ({column}{femur_row}) is {_shown(femur)} but "
+                    f"aPLI - Knee & Tibia ({column}{knee_tibia_row}) is "
+                    f"{_shown(knee_tibia)}; both aPLI rows must carry identical "
+                    "predictions."
+                ),
+            )
+        )
+    return findings
+
+
 def find_prediction_inconsistencies(
     wb, stage_element: str = None, stage_subelement: str = None
 ) -> list:
     """Every prediction-rule violation in *wb* for the crash_protection
     domain, as a list of common.ConsistencyFinding (check =
-    no_prediction_provided). Report-only. Scope filtering follows
+    no_prediction_provided or apli_rows_mismatch). Report-only. Scope filtering follows
     find_missing_required_inputs' (Stage element, Stage subelement)
     convention; scope validity is the caller's concern
     (integrity.find_consistency_findings validates it once).
@@ -156,6 +213,11 @@ def find_prediction_inconsistencies(
                     "T, ST or SA",
                 )
             )
+
+        if len(legform_matrix) >= 3 and common.stage_elements_in_scope(
+            list(_LEGFORM_ROW_SCOPES[1][1]), stage_element, stage_subelement
+        ):
+            findings.extend(_apli_rows_mismatch_findings(df, legform_matrix))
 
     if common.stage_elements_in_scope(
         list(_HEADFORM_SCOPE), stage_element, stage_subelement

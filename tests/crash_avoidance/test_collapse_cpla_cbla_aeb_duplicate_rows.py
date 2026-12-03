@@ -282,7 +282,9 @@ class TestCollapseCbla(unittest.TestCase):
             df,
         )
 
-    def test_both_speeds_aeb_removes_both_choice_rows(self, _mock_plot):
+    def test_aeb_on_both_speeds_keeps_every_row(self, _mock_plot):
+        """CBLA's 20 km/h rows are separate test points from the 15 km/h
+        rows at the same VUT speed, so declaring AEB never collapses them."""
         choice_rows = [
             {
                 "vut_speed": f"{v} km/h",
@@ -293,19 +295,23 @@ class TestCollapseCbla(unittest.TestCase):
             for v in (50, 60, 70, 80)
         ]
         (updated_df, removed_rows, matrix_start_row), df = self._collapse(choice_rows)
-        self.assertEqual(removed_rows, [5, 6])
-        self.assertEqual(len(updated_df), len(df) - 2)
+        self.assertEqual(removed_rows, [])
+        self.assertIs(updated_df, df)
+        self.assertIsNotNone(matrix_start_row)
 
-        points = _get_test_points(updated_df, "CBLA", n_rows=7)
+        points = _get_test_points(updated_df, "CBLA", n_rows=9)
         grid = {(tp.row, tp.col): tp for tp in points}
         self.assertEqual(
             grid[(3, 1)].test_range, matrix_processing.TestRange.STANDARD
-        )  # 50 km/h @ 50%, still standard
+        )  # 50 km/h @ 15, 50%
         self.assertEqual(
-            grid[(3, 2)].test_range, matrix_processing.TestRange.STANDARD
-        )  # 50 km/h @ 25%, promoted
+            grid[(3, 2)].test_range, matrix_processing.TestRange.EXTENDED
+        )  # 50 km/h @ 15, 25%: not promoted
+        self.assertEqual(
+            grid[(5, 2)].test_range, matrix_processing.TestRange.STANDARD
+        )  # 50 km/h @ 20, 25%
 
-    def test_one_aeb_one_fcw_removes_only_the_aeb_speed(self, _mock_plot):
+    def test_one_aeb_one_fcw_keeps_every_row(self, _mock_plot):
         choice_rows = [
             {
                 "vut_speed": "50 km/h",
@@ -333,7 +339,8 @@ class TestCollapseCbla(unittest.TestCase):
             },
         ]
         (updated_df, removed_rows, matrix_start_row), df = self._collapse(choice_rows)
-        self.assertEqual(removed_rows, [5])
+        self.assertEqual(removed_rows, [])
+        self.assertIs(updated_df, df)
 
 
 if __name__ == "__main__":

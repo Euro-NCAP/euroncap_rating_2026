@@ -26,6 +26,7 @@ from euroncap_rating_2026.crash_avoidance.test_info import (
     read_loadcase_info,
     check_cpla_cbla_coherence,
     collapse_cpla_cbla_aeb_duplicate_rows,
+    _aeb_duplicate_matrix_rows,
 )
 
 import logging
@@ -154,6 +155,10 @@ def _derive_cpla_cbla_rows_to_delete(input_file, prediction_frame=None) -> dict:
     derived rows shorter than the input sheet. A frame that was never
     collapsed (prepared before the collapse rule existed) keeps the full
     grid, so marks and grid describe the same rows.
+
+    CBLA is no longer collapsed, but frames prepared by older versions had
+    CBLA's 50/60 km/h AEB rows removed too. A frame shorter by exactly the
+    CPLA rows plus those old CBLA rows gets both deleted from the grid.
     """
     try:
         dfs = common.read_excel_file_to_dfs(input_file)
@@ -167,6 +172,7 @@ def _derive_cpla_cbla_rows_to_delete(input_file, prediction_frame=None) -> dict:
         return {}
 
     rows_to_delete = []
+    legacy_cbla_rows = []
     for test_name in ("CPLA day", "CPLA night", "CBLA"):
         try:
             loadcase_info = read_loadcase_info(
@@ -186,6 +192,14 @@ def _derive_cpla_cbla_rows_to_delete(input_file, prediction_frame=None) -> dict:
                     prediction_df, loadcase_info.test_points, test_name
                 )
             )
+            if test_name == "CBLA" and matrix_start_row is not None:
+                # +2: see below.
+                legacy_cbla_rows = [
+                    matrix_start_row + row + 2
+                    for row in _aeb_duplicate_matrix_rows(
+                        loadcase_info.test_points, test_name
+                    )
+                ]
         except Exception:
             logger.exception("Could not derive collapsed rows for %s.", test_name)
             continue
@@ -193,9 +207,12 @@ def _derive_cpla_cbla_rows_to_delete(input_file, prediction_frame=None) -> dict:
         # worksheet row (matches test_info.preprocess_stage_subelement).
         rows_to_delete.extend(matrix_start_row + row + 2 for row in removed_matrix_rows)
 
-    if rows_to_delete and prediction_frame is not None:
+    if prediction_frame is not None and (rows_to_delete or legacy_cbla_rows):
         expected_rows = len(prediction_df) - len(rows_to_delete)
-        if len(prediction_frame) != expected_rows:
+        legacy_expected_rows = expected_rows - len(legacy_cbla_rows)
+        if legacy_cbla_rows and len(prediction_frame) == legacy_expected_rows:
+            rows_to_delete = sorted(rows_to_delete + legacy_cbla_rows)
+        elif len(prediction_frame) != expected_rows:
             if len(prediction_frame) != len(prediction_df):
                 logger.warning(
                     "Skipping CPLA/CBLA collapse: %s frame has %d rows, "
@@ -287,6 +304,19 @@ def _box_cpla_cbla_standard_range_cells(ws) -> None:
                     cell.border = cell.border + _STANDARD_RANGE_BOX
     except Exception:
         logger.exception("Could not box CPLA/CBLA standard range cells in %s.", ws)
+
+
+def _verification_header_row(ws):
+    """Return the 1-based row of a verif. sheet's test-point header.
+
+    Row 1 holds the sheet's column names; the requirement rows below it
+    (General requirements, Driveability, Blind Spot Monitoring, ...) differ in
+    number per sheet, so the header is found by its "Scenario" label.
+    """
+    for row in range(2, ws.max_row + 1):
+        if ws.cell(row=row, column=1).value == "Scenario":
+            return row
+    return None
 
 
 def write_report(
@@ -492,8 +522,8 @@ def write_report(
         # Grey background on "Value baseline" cells for CPMFC rows
         ###############################################################
         if "verif." in sheet_name:
-            header_row = 6 if "LDC - Single Veh" in sheet_name else 4
-            headers = [cell.value for cell in ws[header_row]]
+            header_row = _verification_header_row(ws)
+            headers = [cell.value for cell in ws[header_row]] if header_row else []
             if "Scenario" in headers and "Value baseline" in headers:
                 scenario_col_idx = headers.index("Scenario") + 1
                 vb_col_idx = headers.index("Value baseline") + 1
@@ -705,10 +735,9 @@ def write_report(
     for sheet_name in wb.sheetnames:
         ws = wb[sheet_name]
         if "verif." in sheet_name:
-            if "LDC - Single Veh" in sheet_name:
-                header_row = 6
-            else:
-                header_row = 4
+            header_row = _verification_header_row(ws)
+            if header_row is None:
+                continue
             common.set_header_by_row(
                 ws,
                 header_row,
@@ -744,7 +773,8 @@ def write_report(
                     dv.add(cell)
 
     ###############################################################
-    # "General requirements" / "Driveability" / "Driver state link" rows
+    # "General requirements" / "Blind Spot Monitoring" / "Driveability" /
+    # "Driver state link" rows
     # are manual OEM inputs that start blank, so the loop above (which only
     # adds validation to cells already containing "PASS"/"FAIL") never
     # reaches their Value cell. Add the same PASS/FAIL dropdown there,
@@ -752,6 +782,7 @@ def write_report(
     ###############################################################
     general_requirement_row_labels = {
         "General requirements",
+        "Blind Spot Monitoring",
         "Driveability",
         "Driver state link",
     }

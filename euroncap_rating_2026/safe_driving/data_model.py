@@ -17,7 +17,9 @@ from euroncap_rating_2026.common import NOT_APPLICABLE, is_not_applicable
 # verif rows whose Value cell is rendered white / not required), plus the
 # Driver monitoring General requirements Values that accept N/A
 # (driver_monitoring.compute_score keeps a stray "N/A" in a DM test-point
-# Value blank). Scoped to named columns so a stray "N/A" typed anywhere else
+# Value blank), and the Seatbelt usage Values, whose rear seat rows accept
+# N/A for a seat that does not exist (the other rows keep a stray "N/A"
+# unassessed). Scoped to named columns so a stray "N/A" typed anywhere else
 # (e.g. a PASS/FAIL Value cell) keeps the historical blank/unassessed
 # behavior.
 PRESERVE_NA_SHEETS = {
@@ -26,6 +28,7 @@ PRESERVE_NA_SHEETS = {
     "OM - Occ. classification verif.": ("Scenario",),
     "VA - ACC verif.": ("Scenario",),
     "DE - DM verif.": ("Value",),
+    "OM - Seatbelt usage verif.": ("Value",),
 }
 
 

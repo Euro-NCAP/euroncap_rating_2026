@@ -5,8 +5,15 @@
 # See http://www.apache.org/licenses/LICENSE-2.0 for details.
 
 import unittest
+from importlib.resources import files
 
-from euroncap_rating_2026.crash_protection.measurement import Measurement
+from euroncap_rating_2026 import common
+
+from euroncap_rating_2026.crash_protection.measurement import (
+    FARSIDE_PELVIS_MODIFIERS,
+    Measurement,
+    total_modifier,
+)
 
 
 class TestMeasurementColour(unittest.TestCase):
@@ -217,6 +224,65 @@ class TestMeasurementBlankValue(unittest.TestCase):
         self.assertIsNone(
             Measurement(name="Effective height modifier", value=None).color
         )
+
+
+class TestTotalModifier(unittest.TestCase):
+    """Side Impact 4.2.3: any far side pelvis / lumbar exceedance costs 25%
+    once, however many of the four are exceeded."""
+
+    @staticmethod
+    def _farside(fpubic=1.0, fy=1.0, fz=1.0, mx=100.0):
+        return [
+            Measurement(name="Fpubic symphysis", value=fpubic),
+            Measurement(name="Fy lumbar", value=fy),
+            Measurement(name="Fz lumbar", value=fz),
+            Measurement(name="Mx lumbar", value=mx),
+        ]
+
+    def test_no_exceedance_is_zero(self):
+        self.assertEqual(total_modifier(self._farside()), 0.0)
+
+    def test_one_exceedance_is_25(self):
+        self.assertEqual(total_modifier(self._farside(fpubic=2.8)), 25.0)
+
+    def test_two_exceedances_still_25(self):
+        self.assertEqual(total_modifier(self._farside(fpubic=5.0, mx=130.0)), 25.0)
+
+    def test_four_exceedances_still_25(self):
+        measurements = self._farside(fpubic=5.0, fy=2.0, fz=3.5, mx=120.0)
+        self.assertEqual(total_modifier(measurements), 25.0)
+
+    def test_no_value_is_none(self):
+        self.assertIsNone(total_modifier(self._farside(None, None, None, None)))
+        self.assertIsNone(total_modifier([]))
+
+    def test_other_modifiers_still_add_up(self):
+        measurements = [
+            Measurement(name="Shoulder belt load", value=6.0),
+            Measurement(name="Pedal blocking", value=60.0),
+        ] + self._farside(fpubic=5.0, fy=2.5)
+        self.assertEqual(total_modifier(measurements), 40.0 + 20.0 + 25.0)
+
+
+class TestFarsidePelvisModifiersOnlyOnFarside(unittest.TestCase):
+    """total_modifier counts the four far side pelvis / lumbar names once.
+    That is only safe while they are measurements (no HPL, LPL or Capping)
+    on the far side sheet alone; elsewhere Fpubic symphysis is a scored
+    criterion."""
+
+    def test_packaged_template_has_them_as_measurements_only_on_farside(self):
+        dfs = common.read_excel_file_to_dfs(
+            str(files("data").joinpath("cp_template.xlsx"))
+        )
+        sheets = set()
+        for sheet_name, df in dfs.items():
+            if not {"Criteria", "HPL", "LPL"}.issubset(df.columns):
+                continue
+            rows = df[df["Criteria"].isin(FARSIDE_PELVIS_MODIFIERS)]
+            limits = ["HPL", "LPL"] + (["Capping"] if "Capping" in df else [])
+            if rows[limits].isna().all(axis=1).any():
+                sheets.add(sheet_name)
+        self.assertEqual(sheets, {"CP - Side Farside"})
 
 
 if __name__ == "__main__":

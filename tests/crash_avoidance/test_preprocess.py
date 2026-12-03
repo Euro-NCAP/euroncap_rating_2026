@@ -15,9 +15,14 @@ from unittest.mock import patch
 from click.testing import CliRunner
 
 import openpyxl
+import pandas as pd
 
 from euroncap_rating_2026 import common
-from euroncap_rating_2026.crash_avoidance import data_model, test_info
+from euroncap_rating_2026.crash_avoidance import (
+    data_model,
+    matrix_processing,
+    test_info,
+)
 from euroncap_rating_2026.crash_avoidance.compute_score import compute_score
 from euroncap_rating_2026.crash_avoidance.preprocess import (
     add_verification_sheets_to_dfs,
@@ -303,6 +308,136 @@ class TestDocumentationDataSurviveFullPipeline(unittest.TestCase):
                 self.assertEqual(rows, expected[sheet_name])
                 for value in rows.values():
                     self.assertIsInstance(value, str)
+
+
+def _verification_df(sheet_name):
+    df = pd.DataFrame({"Scenario": ["CC ELK OvU", "CC ELK OvU"], "Value": [1.0, 2.0]})
+    return preprocess_module.add_general_requirements_rows({sheet_name: df})[sheet_name]
+
+
+class TestBlindSpotMonitoringRow(unittest.TestCase):
+    """Only LDC - Car & PTW verif. gets a Blind Spot Monitoring row, right
+    below General requirements; the test points are found below it."""
+
+    def test_row_only_on_ldc_car_and_ptw(self):
+        df = _verification_df("LDC - Car & PTW verif.")
+        self.assertEqual(
+            df["Scenario"].tolist()[:3],
+            ["General requirements", "Blind Spot Monitoring", ""],
+        )
+        self.assertEqual(df.loc[1, "Value"], "")
+        for sheet_name in [
+            "FC - Car & PTW verif.",
+            "LSC - Car & PTW verif.",
+            "LDC - Single Veh verif.",
+        ]:
+            with self.subTest(sheet_name=sheet_name):
+                self.assertNotIn(
+                    "Blind Spot Monitoring",
+                    _verification_df(sheet_name)["Scenario"].tolist(),
+                )
+
+    def test_test_points_found_below_any_requirement_rows(self):
+        for sheet_name in [
+            "LDC - Car & PTW verif.",
+            "FC - Car & PTW verif.",
+            "LDC - Single Veh verif.",
+        ]:
+            with self.subTest(sheet_name=sheet_name):
+                points = data_model.get_test_point_df_from_verification_df(
+                    _verification_df(sheet_name), sheet_name.removesuffix(" verif.")
+                )
+                self.assertEqual(points["Scenario"].tolist(), ["CC ELK OvU"] * 2)
+                self.assertEqual(points["Value"].tolist(), [1.0, 2.0])
+
+
+class TestBlindSpotMonitoringEndToEnd(unittest.TestCase):
+    """A preprocessed template carries the Blind Spot Monitoring row with a
+    PASS/FAIL dropdown, and compute_score reads it for the ELK overtaking
+    scores (FAIL or blank -> no half point; no row -> half point)."""
+
+    def _preprocess(self, output_dir):
+        pristine_path = str(files("data").joinpath("ca_template.xlsx"))
+        input_file = str(Path(output_dir) / "ca_template_versioned.xlsx")
+        shutil.copy(pristine_path, input_file)
+        common.add_version_sheet(
+            input_file, cli_command=common.CliCommand.GENERATE_TEMPLATE
+        )
+        result = CliRunner().invoke(
+            preprocess, ["--input_file", input_file, "--output_path", output_dir]
+        )
+        self.assertEqual(result.exit_code, 0, result.output)
+        return str(Path(output_dir) / "ca_preprocessed_template.xlsx")
+
+    def _bsm_passed_per_test(self, preprocessed_file, output_dir):
+        calls = {}
+        original = test_info.compute_predicted_score
+
+        def spy(test_name, test_points, bsm_passed=True):
+            calls.setdefault(test_name, set()).add(bsm_passed)
+            return original(test_name, test_points, bsm_passed=bsm_passed)
+
+        # The pristine template claims no scenario (blank prediction methods),
+        # which skips scoring; claim every scenario so it is scored.
+        vta = matrix_processing.PredictionSource.VTA
+        with (
+            patch.object(test_info, "compute_predicted_score", spy),
+            patch.object(
+                matrix_processing,
+                "get_prediction_methods",
+                return_value=(vta, vta),
+            ),
+        ):
+            result = CliRunner().invoke(
+                compute_score,
+                ["--input_file", preprocessed_file, "--output_path", output_dir],
+            )
+        self.assertEqual(result.exit_code, 0, result.output)
+        return calls
+
+    def _set_bsm(self, preprocessed_file, value, delete=False):
+        wb = openpyxl.load_workbook(preprocessed_file)
+        ws = wb["LDC - Car & PTW verif."]
+        headers = [c.value for c in ws[1]]
+        self.assertEqual(ws.cell(row=3, column=1).value, "Blind Spot Monitoring")
+        if delete:
+            ws.delete_rows(3)
+        else:
+            ws.cell(row=3, column=headers.index("Value") + 1).value = value
+        wb.save(preprocessed_file)
+
+    def test_template_row_has_pass_fail_dropdown(self):
+        with tempfile.TemporaryDirectory() as output_dir:
+            ws = openpyxl.load_workbook(self._preprocess(output_dir))[
+                "LDC - Car & PTW verif."
+            ]
+            self.assertEqual(ws.cell(row=2, column=1).value, "General requirements")
+            self.assertEqual(ws.cell(row=3, column=1).value, "Blind Spot Monitoring")
+            self.assertEqual(ws.cell(row=5, column=1).value, "Scenario")
+            value_col = [c.value for c in ws[1]].index("Value") + 1
+            bsm_cell = ws.cell(row=3, column=value_col).coordinate
+            self.assertTrue(
+                any(
+                    dv.formula1 == '"PASS,FAIL"' and bsm_cell in dv.sqref
+                    for dv in ws.data_validations.dataValidation
+                )
+            )
+
+    def test_compute_score_reads_the_row(self):
+        for value, delete, expected in [
+            ("PASS", False, True),
+            ("FAIL", False, False),
+            (None, False, False),
+            (None, True, True),
+        ]:
+            with (
+                self.subTest(value=value, delete=delete),
+                tempfile.TemporaryDirectory() as output_dir,
+            ):
+                preprocessed_file = self._preprocess(output_dir)
+                self._set_bsm(preprocessed_file, value, delete=delete)
+                calls = self._bsm_passed_per_test(preprocessed_file, output_dir)
+                self.assertEqual(calls.get("CC ELK OvU"), {expected})
 
 
 if __name__ == "__main__":

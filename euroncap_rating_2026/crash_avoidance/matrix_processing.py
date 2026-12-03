@@ -508,10 +508,13 @@ class ComputedTestPoint:
             ],
         }
 
+        # FC v1.2 sec 5.2, Figure 5-2: Green ends at 35 km/h speed reduction for
+        # VUT speeds >= 40 km/h, at 30 km/h (= the full speed) for 30 km/h.
+        green_upper = 30.0 if vut_speed <= 30.0 else 35.0
         mitigation_scenarios_thresholds = [
             (common.PredictionColor.RED, 10.0),
             (common.PredictionColor.ORANGE, 20.0),
-            (common.PredictionColor.GREEN, 30.0),
+            (common.PredictionColor.GREEN, green_upper),
             (common.PredictionColor.RED, float("inf")),
         ]
         avoidance_thresholds = [
@@ -609,7 +612,6 @@ class ComputedTestPoint:
         elif is_mitigation:
             logger.debug(f"Test name '{self.test_name}' is in mitigation scenarios.")
             # Use similar logic as mitigation_or_avoidance_scenarios
-            speed = 30.0 if vut_speed == 30.0 else 35.0
 
             predicted_color = self._verify(
                 mitigation_scenarios_thresholds,
@@ -889,10 +891,12 @@ def classify_cbla_rows(row_vut_speeds, row_target_speeds):
     """
     Determine, for each row of a CBLA matrix, the set of "Impact location"
     values that count as standard range -- from the matrix's actual
-    VUT-speed/Target-speed pairing, so a fixed-band row correctly picks up
-    the promoted 25% IL once its choice-band sibling at the same VUT speed
-    has been collapsed away (see classify_cpla_rows for the CPLA analog, and
-    test_info.collapse_cpla_cbla_aeb_duplicate_rows for the collapse itself).
+    VUT-speed/Target-speed pairing, so a fixed-band row picks up the
+    promoted 25% IL when its choice-band sibling at the same VUT speed is
+    missing. CBLA is no longer collapsed (see
+    test_info.collapse_cpla_cbla_aeb_duplicate_rows), so this only happens
+    on prediction frames collapsed by older versions; their verification
+    sheets were drawn with that promoted range.
 
     CBLA's bands are already tellable apart by content ("Target speed" 15
     km/h fixed vs 20 km/h choice -- see is_fcw_declared_as_aeb), so unlike
@@ -938,8 +942,9 @@ def _check_extended_range_cbla(attributes):
 
     When the test point carries a precomputed "_cbla_standard_ils" attribute
     (see classify_cbla_rows), that takes precedence -- it additionally
-    accounts for a collapsed choice-band duplicate promoting the fixed row's
-    25% IL cell, which the static per-Target-speed mapping alone can't know.
+    accounts for a missing choice-band row (old collapsed frames) promoting
+    the fixed row's 25% IL cell, which the static per-Target-speed mapping
+    alone can't know.
 
     Returns None (defer to the static EXTENDED_RANGE_CELLS fallback) if the
     attributes needed aren't present.

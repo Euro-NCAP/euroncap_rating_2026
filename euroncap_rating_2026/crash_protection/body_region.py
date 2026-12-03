@@ -7,7 +7,10 @@
 from pydantic import BaseModel, field_validator
 from typing import List, Optional
 from euroncap_rating_2026.crash_protection.criteria import Criteria
-from euroncap_rating_2026.crash_protection.measurement import Measurement
+from euroncap_rating_2026.crash_protection.measurement import (
+    Measurement,
+    total_modifier,
+)
 from euroncap_rating_2026.numeric import round_half_up
 import numpy as np
 import logging
@@ -31,6 +34,8 @@ class BodyRegion(BaseModel):
     name: str
     _criteria: List[Criteria] = []
     _measurement: List[Measurement] = []
+    # Measurements of another region that modify this region's score.
+    _linked_measurements: List[Measurement] = []
     bodyregion_score: Optional[float] = None
     score: Optional[float] = None
     inspection: Optional[float] = None
@@ -182,14 +187,10 @@ class BodyRegion(BaseModel):
             and self.inspection is not None
             and self.max_score is not None
         ):
-            measurements = [
-                measurement.modifier
-                for measurement in self._measurement
-                if measurement.modifier is not None
-            ]
-            total_measurement_modifier = None
-            if measurements:
-                total_measurement_modifier = sum(measurements)
+            total_measurement_modifier = total_modifier(
+                self.get_modifier_measurements()
+            )
+            if total_measurement_modifier is not None:
                 bodyregion_score_modified = max(
                     self.bodyregion_score - total_measurement_modifier, 0
                 )
@@ -232,6 +233,24 @@ class BodyRegion(BaseModel):
             measurement_list (List[Measurement]): The list of measurements.
         """
         self._measurement = measurement_list
+
+    def set_linked_measurements(self, measurement_list: List[Measurement]):
+        """
+        Sets measurements of another body region that modify this one's score.
+
+        Args:
+            measurement_list (List[Measurement]): The linked measurements.
+        """
+        self._linked_measurements = measurement_list
+
+    def get_modifier_measurements(self) -> List[Measurement]:
+        """
+        Retrieves every measurement that modifies this body region's score.
+
+        Returns:
+            List[Measurement]: Own measurements followed by linked ones.
+        """
+        return list(self._measurement) + list(self._linked_measurements)
 
     def get_measurement_list(self) -> List[Measurement]:
         """

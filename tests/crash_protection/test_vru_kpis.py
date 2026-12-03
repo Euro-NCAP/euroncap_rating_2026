@@ -66,8 +66,8 @@ EXPECTED_COUNTS = {
 }
 EXPECTED_PREDICTED = {"Cyclist": 2.25, "Adult": 1.25, "Child": 2.0}
 # Cyclist: green+yellow+orange+blue = 4; Adult: green+brown+2x green-20 = 4;
-# Child: green+red+d green+d red = 4 valid + 2 green-30 * 2 = 8.
-EXPECTED_MAX_POINTS = {"Cyclist": 4.0, "Adult": 4.0, "Child": 8.0}
+# Child: green+red+d green+d red+2x green-30 = 6 (each grid point once).
+EXPECTED_MAX_POINTS = {"Cyclist": 4.0, "Adult": 4.0, "Child": 6.0}
 
 # A "Correct" tested value for each prediction (VRU thresholds 650/1700,
 # bands at 650/1000/1350/1700); A-pillar limits are 1000/1000 and 1700/1700.

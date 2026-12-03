@@ -13,6 +13,7 @@ import openpyxl
 from euroncap_rating_2026.crash_protection import vru_processing
 from euroncap_rating_2026.crash_protection import data_loader
 from euroncap_rating_2026.crash_protection import integrity
+from euroncap_rating_2026.crash_protection.measurement import total_modifier
 from euroncap_rating_2026 import common
 from euroncap_rating_2026 import config
 import sys
@@ -323,11 +324,8 @@ def update_bodyregion(df, loadcase):
 
         df.loc[index, "Body regionscore"] = body_region.bodyregion_score
         df.loc[index, "Score"] = body_region.score
-        df.loc[index, "Modifiers"] = sum(
-            measurement.modifier
-            for measurement in body_region._measurement
-            if measurement.modifier is not None
-        )
+        modifiers = total_modifier(body_region.get_modifier_measurements())
+        df.loc[index, "Modifiers"] = 0 if modifiers is None else modifiers
         if body_region.max_score is not None:
             df.loc[index, "Max score"] = body_region.max_score
         logger.debug(

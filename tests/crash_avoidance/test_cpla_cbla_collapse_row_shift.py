@@ -8,7 +8,7 @@
 Regression test for the row-shift bookkeeping in
 test_info.preprocess_stage_subelement: CPLA day, CPLA night, and CBLA all
 share one sheet ("FC - Ped & Cyc pred."), top to bottom. When CPLA day's
-collapse removes rows, CBLA's matrix is relocated (by
+collapse removes rows, CPLA night's matrix is relocated (by
 matrix_processing.get_matrix_indices' label search) correctly in the
 already-shrunk in-memory DataFrame -- but the worksheet rows reported in
 StageSubelement.removed_prediction_rows must be translated back to the
@@ -23,6 +23,7 @@ from unittest.mock import patch
 
 from euroncap_rating_2026 import common
 from euroncap_rating_2026.crash_avoidance import data_model
+from euroncap_rating_2026.crash_avoidance import matrix_processing
 from euroncap_rating_2026.crash_avoidance import test_info
 
 PREDICTION_SHEET = "FC - Ped & Cyc pred."
@@ -47,7 +48,7 @@ class TestCplaCblaCollapseRowShift(unittest.TestCase):
         pristine_path = str(files("data").joinpath("ca_template.xlsx"))
         self.dfs = common.read_excel_file_to_dfs(pristine_path)
 
-    def test_cpla_day_collapse_does_not_corrupt_cbla_row_numbers(self):
+    def test_cpla_day_collapse_does_not_corrupt_cpla_night_row_numbers(self):
         df = self.dfs[PREDICTION_SHEET]
 
         # CPLA day's choice-band rows for 50/60 km/h are DataFrame rows 7, 8
@@ -57,10 +58,10 @@ class TestCplaCblaCollapseRowShift(unittest.TestCase):
         _declare_choice_band_aeb(df, 7)  # 50 km/h
         _declare_choice_band_aeb(df, 8)  # 60 km/h
 
-        # CBLA's choice-band rows for 50/60 km/h are DataFrame rows 32, 33
-        # (matrix start_row=27, matrix-relative rows 5, 6).
-        _declare_choice_band_aeb(df, 32)  # 50 km/h
-        _declare_choice_band_aeb(df, 33)  # 60 km/h
+        # CPLA night's choice-band rows for 50/60 km/h are DataFrame rows
+        # 20, 21 (matrix start_row=14, matrix-relative rows 6, 7).
+        _declare_choice_band_aeb(df, 20)  # 50 km/h
+        _declare_choice_band_aeb(df, 21)  # 60 km/h
 
         with patch(
             "euroncap_rating_2026.crash_avoidance.test_info.get_vehicle_response",
@@ -73,14 +74,14 @@ class TestCplaCblaCollapseRowShift(unittest.TestCase):
         removed_rows = result.removed_prediction_rows[PREDICTION_SHEET]
 
         # Worksheet (1-based, pre-collapse) rows: CPLA day's 50/60 choice
-        # rows are 9, 10; CBLA's are 34, 35 -- both in *original* sheet
-        # coordinates, unaffected by CPLA day's collapse happening first.
-        self.assertEqual(sorted(removed_rows), [9, 10, 34, 35])
+        # rows are 9, 10; CPLA night's are 22, 23 -- both in *original*
+        # sheet coordinates, unaffected by CPLA day's collapse happening
+        # first.
+        self.assertEqual(sorted(removed_rows), [9, 10, 22, 23])
 
-    def test_only_cbla_collapses_reports_its_own_original_rows(self):
-        """Sanity check isolating CBLA: with nothing collapsed above it,
-        its rows must still be reported correctly (no accidental off-by-N
-        from the offset bookkeeping when the offset is zero)."""
+    def test_cbla_declared_aeb_removes_no_rows(self):
+        """CBLA's 20 km/h rows at 50/60 km/h are separate test points from
+        the 15 km/h rows, so declaring AEB on them removes nothing."""
         df = self.dfs[PREDICTION_SHEET]
         _declare_choice_band_aeb(df, 32)  # CBLA 50 km/h
         _declare_choice_band_aeb(df, 33)  # CBLA 60 km/h
@@ -93,8 +94,55 @@ class TestCplaCblaCollapseRowShift(unittest.TestCase):
                 self.dfs, "Frontal Collisions", "Pedestrian & cyclist"
             )
 
-        removed_rows = result.removed_prediction_rows[PREDICTION_SHEET]
-        self.assertEqual(sorted(removed_rows), [34, 35])
+        removed_rows = result.removed_prediction_rows.get(PREDICTION_SHEET, [])
+        self.assertEqual(removed_rows, [])
+
+
+class TestCblaAebPointsDrawnAndScored(unittest.TestCase):
+    """End to end on the packaged template: AEB declared on CBLA's 50/60
+    km/h rows at Target speed 20 km/h keeps all 9 CBLA rows, and the 50/20
+    km/h AEB point is drawn and scored as FCW declared as AEB."""
+
+    def test_50_20_aeb_point_drawn_and_scored(self):
+        dfs = common.read_excel_file_to_dfs(
+            str(files("data").joinpath("ca_template.xlsx"))
+        )
+        df = dfs[PREDICTION_SHEET]
+        _declare_choice_band_aeb(df, 32)  # CBLA 50 km/h @ 20 km/h
+        _declare_choice_band_aeb(df, 33)  # CBLA 60 km/h @ 20 km/h
+
+        with (
+            patch(
+                "euroncap_rating_2026.crash_avoidance.test_info.get_vehicle_response",
+                return_value=data_model.VehicleResponse.WARNING,
+            ),
+            patch("euroncap_rating_2026.crash_avoidance.matrix_processing.plot_matrix"),
+        ):
+            result = test_info.preprocess_stage_subelement(
+                dfs, "Frontal Collisions", "Pedestrian & cyclist"
+            )
+
+        self.assertEqual(result.removed_prediction_rows, {})
+        drawn = {
+            (tp.attributes["VUT speed"], tp.attributes["Target speed"]): tp
+            for tp in result.selected_points_dict["CBLA"]
+        }
+        point = drawn[("50 km/h", "20 km/h")]
+        self.assertIn(("60 km/h", "20 km/h"), drawn)
+        self.assertEqual(point.total_rows, 9)
+        self.assertEqual(point.attributes["Function"], "AEB")
+        self.assertEqual(point.attributes["Impact location"], "25%")
+        self.assertEqual(point.test_range, matrix_processing.TestRange.STANDARD)
+
+        # Scored as avoidance: no impact keeps Green, any impact is Red.
+        for value, expected in (
+            (0.0, common.PredictionColor.GREEN),
+            (10.0, common.PredictionColor.RED),
+        ):
+            computed = matrix_processing.ComputedTestPoint(
+                test_name="CBLA", test_point=point, value=value
+            )
+            self.assertEqual(computed.computed_color, expected, value)
 
 
 if __name__ == "__main__":

@@ -81,8 +81,10 @@ def check_general_requirements_rules(dfs, loadcase_score_dict, scenario_scores_d
     FAIL condition (any one is sufficient):
     - FC - Car & PTW General requirements == FAIL
     - FC - Ped & Cyc General requirements == FAIL
-    - Prediction CPNA day  @ Impact location 75% / speed 10 km/h != Green
-    - Prediction CPNA night @ Impact location 75% / speed 10 km/h != Green
+    - Prediction CPNA day  @ Impact location 75% / speed 10 km/h == Red
+    - Prediction CPNA night @ Impact location 75% / speed 10 km/h == Red
+      (Frontal Collisions §5.1: the system shall operate at 10 km/h in
+      CPNA-75. Only an explicit Red fails; N/A and blank do not)
     - Any CCRs standard-range test point at speed <= 20 km/h != Green
 
     When FAIL: all Frontal Collisions scores are zeroed out.
@@ -104,32 +106,30 @@ def check_general_requirements_rules(dfs, loadcase_score_dict, scenario_scores_d
             return None
         return str(matches.iloc[0]["Value"]).strip().lower()
 
-    def _get_colors_at_cells(prediction_df, test_name, cells):
+    def _get_colors_at_cells(prediction_df, text_df, test_name, cells):
         """
         Extract prediction colors at specific cells within a test matrix.
 
-        Uses MATRIX_INDICES to locate the sub-table in the prediction sheet,
-        then reads the color at each (row, col) position (0-based within the
-        test matrix).
+        The matrix is located by its label on the text prediction sheet
+        (the colour frame holds no labels), then the color at each
+        (row, col) position (0-based within the test matrix) is read from
+        the colour frame. Both frames come from the same sheet with row 1
+        as header, so their rows line up.
 
         Args:
-            prediction_df: DataFrame returned by load_verification_sheet_with_bg_colors.
+            prediction_df: The "(bg)" colour frame of the prediction sheet.
+            text_df: The text frame of the same prediction sheet.
             test_name: Key in MATRIX_INDICES (e.g. "CPNA day", "CCRs").
             cells: List of (row, col) tuples, 0-based within the test matrix.
 
         Returns:
             List of PredictionColor values (None for out-of-bounds cells).
         """
-        matrix_indices = matrix_processing.get_matrix_indices(prediction_df, test_name)
+        matrix_indices = matrix_processing.get_matrix_indices(text_df, test_name)
         if not matrix_indices:
             logger.warning(f"Test name '{test_name}' not found in MATRIX_INDICES.")
             return []
-        # Prediction sheets are read with Excel row 1 consumed as DataFrame headers.
-        # Top matrices already align at row index 1, while later blocks are shifted
-        # up by one DataFrame row relative to the template coordinates.
         start_row = matrix_indices["start_row"]
-        if start_row > 1:
-            start_row -= 1
         start_col = matrix_indices["start_col"]
         logger.debug(
             f"Extracting colors for test '{test_name}' from prediction DataFrame "
@@ -157,18 +157,22 @@ def check_general_requirements_rules(dfs, loadcase_score_dict, scenario_scores_d
 
     fc_ped_cyc_pred_df = dfs["FC - Ped & Cyc pred. (bg)"]
     fc_car_ptw_pred_df = dfs["FC - Car & PTW pred. (bg)"]
+    # Fall back to the colour frame when the text sheet is absent: the
+    # lookup then only finds a matrix whose label is the sheet header.
+    fc_ped_cyc_text_df = dfs.get("FC - Ped & Cyc pred.", fc_ped_cyc_pred_df)
+    fc_car_ptw_text_df = dfs.get("FC - Car & PTW pred.", fc_car_ptw_pred_df)
 
-    # CPNA day: matrix is 6 rows x 5 cols (MATRIX_INDICES start_row=72, start_col=5)
-    # Set (row, col) to the cell for 75% impact location / 10 km/h within that sub-table.
-    cpna_day_cells = [(0, 3)]
+    # CPNA day: matrix is 6 rows x 5 cols, impact locations 90/75/50/25/10%.
+    # (0, 1) is the 10 km/h row, 75% impact location.
+    cpna_day_cells = [(0, 1)]
     cpna_day_colors = _get_colors_at_cells(
-        fc_ped_cyc_pred_df, "CPNA day", cpna_day_cells
+        fc_ped_cyc_pred_df, fc_ped_cyc_text_df, "CPNA day", cpna_day_cells
     )
 
-    # CPNA night: same matrix shape (MATRIX_INDICES start_row=81, start_col=5)
-    cpna_night_cells = [(0, 3)]
+    # CPNA night: same matrix shape.
+    cpna_night_cells = [(0, 1)]
     cpna_night_colors = _get_colors_at_cells(
-        fc_ped_cyc_pred_df, "CPNA night", cpna_night_cells
+        fc_ped_cyc_pred_df, fc_ped_cyc_text_df, "CPNA night", cpna_night_cells
     )
 
     # CCRs: matrix is 8 rows x 7 cols (MATRIX_INDICES start_row=1, start_col=3)
@@ -186,17 +190,13 @@ def check_general_requirements_rules(dfs, loadcase_score_dict, scenario_scores_d
         (1, 5),
     ]
     ccrs_leq20_colors = _get_colors_at_cells(
-        fc_car_ptw_pred_df, "CCRs", ccrs_leq20_cells
+        fc_car_ptw_pred_df, fc_car_ptw_text_df, "CCRs", ccrs_leq20_cells
     )
 
     fail_fc_car_ptw = fc_car_ptw_gr == "fail"
     fail_fc_ped_cyc = fc_ped_cyc_gr == "fail"
-    fail_cpna_day = any(
-        c is not None and c != common.PredictionColor.GREEN for c in cpna_day_colors
-    )
-    fail_cpna_night = any(
-        c is not None and c != common.PredictionColor.GREEN for c in cpna_night_colors
-    )
+    fail_cpna_day = common.PredictionColor.RED in cpna_day_colors
+    fail_cpna_night = common.PredictionColor.RED in cpna_night_colors
     fail_ccrs = any(
         c is not None and c != common.PredictionColor.GREEN for c in ccrs_leq20_colors
     )
@@ -492,13 +492,16 @@ def get_updated_dfs(dfs, loadcase_score_dict):
     return updated_dfs
 
 
-def calculate_score(dfs: dict) -> dict:
+def calculate_score(dfs: dict, protocol=None) -> dict:
     """Calculate crash avoidance NCAP scores from input dataframes.
 
     Args:
         dfs: Dictionary of dataframes from the input Excel file, including
              ``"{sheet} (bg)"`` entries for every ``"pred."`` sheet (produced
              by ``common.read_excel_file_to_dfs(..., load_bg_colors=True)``).
+        protocol: Rating protocol to score against; None reads the marker in
+            dfs["Version"] and falls back to Euro NCAP. Only Euro NCAP applies
+            the LSC Car & PTW "considered failed" rule.
 
     Returns:
         dict: Updated dataframes with computed scores (no ``"(bg)"`` keys).
@@ -509,6 +512,7 @@ def calculate_score(dfs: dict) -> dict:
     # preprocess() call) never went through rebuild_trusted_input, so this
     # must happen unconditionally here rather than being assumed done
     # upstream. Only the designated grey input cells are carried over.
+    protocol = common.resolve_protocol(protocol, dfs=dfs)
     dfs = integrity.rebuild_trusted_input_dfs(dfs)
 
     if "Scenario Scores" not in dfs:
@@ -530,7 +534,7 @@ def calculate_score(dfs: dict) -> dict:
         if stage_subelement not in loadcase_score_dict[stage_element]:
             loadcase_score_dict[stage_element][stage_subelement] = {}
 
-        compute_stage_score(dfs, stage_info, loadcase_score_dict)
+        compute_stage_score(dfs, stage_info, loadcase_score_dict, protocol=protocol)
 
     apply_cross_scenario_robustness_rule(loadcase_score_dict)
 

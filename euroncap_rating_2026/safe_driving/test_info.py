@@ -74,25 +74,22 @@ def preprocess_stage_subelement(
 
     if subelement_name == "Seatbelt usage":
 
-        rear_seats_info = param_dict.get("Rear seat occupancy", {})
-        num_rear_seats = rear_seats_info.get("Number of rear seats")
-        rear_seat_df = seatbelt_usage.generate_seatbelt_usage_rear_seat_df(
-            num_rear_seats
-        )
+        # Every rear seat is listed (Seat 4 to Seat 9), whatever "Number of
+        # rear seats" says; a seat that does not exist is assessed as N/A.
+        rear_seat_df = seatbelt_usage.generate_seatbelt_usage_rear_seat_df()
         logger.debug(f"Generated rear seat seatbelt usage dataframe:\n{rear_seat_df}")
         seatbelt_usage_df = seatbelt_usage.generate_seatbelt_usage_df(param_dict)
         logger.debug(f"Generated seatbelt usage dataframe:\n{seatbelt_usage_df}")
 
-        if rear_seat_df is not None:
-            seatbelt_usage_df = pd.concat(
-                [seatbelt_usage_df, rear_seat_df], ignore_index=True
-            )
+        seatbelt_usage_df = pd.concat(
+            [seatbelt_usage_df, rear_seat_df], ignore_index=True
+        )
 
         logger.debug(f"Final seatbelt usage dataframe:\n{seatbelt_usage_df}")
 
         scenario_scores_df = dfs.get("Scenario Scores", pd.DataFrame())
         scenario_scores_df = seatbelt_usage.update_scenario_scores_with_rear_seats(
-            scenario_scores_df, num_rear_seats
+            scenario_scores_df
         )
 
         dfs["OM - Seatbelt usage verif."] = seatbelt_usage_df

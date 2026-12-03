@@ -859,5 +859,93 @@ class TestLabelsRoundTripWithChildPresence(unittest.TestCase):
         self.assertEqual(labels(result_df), labels(om_df))
 
 
+class TestChildPresenceElementSurvivesRescore(unittest.TestCase):
+    """With a CLB Warning-only system and a CEUV system covering rear seats
+    only, the last CLB Element and the first CEUV Element are both
+    "Rear Seat - Warning". The scored sheet must keep the CEUV label, so the
+    sheet written back from it is filled and scored the same way again."""
+
+    CLB = "Child left behind"
+    CEUV = "Child enters unlocked vehicle"
+    W = data_model.OPTypeOfSystem.WARNING.value
+    WI = data_model.OPTypeOfSystem.WARNING_AND_INTERVENTION.value
+    ALL = data_model.OPSeatCoverage.ALL_PASSENGER_SEATS.value
+    REAR = data_model.OPSeatCoverage.REAR_SEATS.value
+
+    def _input_params(self, clb, ceuv):
+        return pd.DataFrame(
+            {
+                "Scenario": [self.CLB, None, self.CEUV, None],
+                "Input parameter": ["Type of system", "Seat coverage"] * 2,
+                "Value": [clb[0], clb[1], ceuv[0], ceuv[1]],
+            }
+        )
+
+    @staticmethod
+    def _labels(df):
+        return [
+            ["" if common.is_empty_cell(v) else str(v) for v in row]
+            for row in df[["Category", "Scenario", "Element"]].values
+        ]
+
+    @staticmethod
+    def _refill_pass(om_df):
+        """Blank every value, then fill PASS on each row a lab fills by
+        label: rows with an Element, and the General requirements rows."""
+        om_df = om_df.drop(columns="Score").copy()
+        scenario = (
+            om_df["Scenario"]
+            .map(lambda v: pd.NA if common.is_empty_cell(v) else v)
+            .ffill()
+        )
+        has_label = ~om_df["Element"].map(common.is_empty_cell) | (
+            scenario == "General requirements"
+        )
+        om_df["Value"] = np.where(has_label, "PASS", None)
+        return om_df
+
+    def _score(self, input_params, om_df):
+        return occupant_presence.compute_classification_score(
+            {"Input parameters": input_params, "OM - Occ. presence verif.": om_df}
+        )
+
+    def test_scored_sheet_keeps_labels_and_rescores_the_same(self):
+        cases = [
+            ((self.W, self.REAR), (self.W, self.REAR), 1.5, 0.5),
+            ((self.W, self.REAR), (self.WI, self.REAR), 1.5, 0.5),
+            ((self.W, self.ALL), (self.W, self.REAR), 3.0, 0.5),
+            ((self.W, self.ALL), (self.WI, self.REAR), 3.0, 0.5),
+        ]
+        for clb, ceuv, clb_score, ceuv_score in cases:
+            with self.subTest(clb=clb, ceuv=ceuv):
+                input_params = self._input_params(clb, ceuv)
+                om_df = occupant_presence.preprocess({"Input parameters": input_params})
+                om_df["Value"] = "PASS"
+
+                scored_df, first = self._score(input_params, om_df.copy())
+                self.assertEqual(self._labels(scored_df), self._labels(om_df))
+
+                _, second = self._score(input_params, self._refill_pass(scored_df))
+                for scores in (first, second):
+                    self.assertEqual(scores[self.CLB], clb_score)
+                    self.assertEqual(scores[self.CEUV], ceuv_score)
+
+    def test_stored_sheet_with_blank_ceuv_element_heals_after_one_pass(self):
+        input_params = self._input_params((self.W, self.REAR), (self.W, self.REAR))
+        om_df = occupant_presence.preprocess({"Input parameters": input_params})
+        om_df["Score"] = np.nan
+        # A sheet stored before the fix: the CEUV row lost its Element.
+        ceuv_row = om_df.index[om_df["Scenario"] == self.CEUV][0]
+        self.assertEqual(om_df.at[ceuv_row, "Element"], "Rear Seat - Warning")
+        om_df.at[ceuv_row, "Element"] = ""
+
+        scored_df, first = self._score(input_params, self._refill_pass(om_df))
+        self.assertTrue(pd.isna(first[self.CEUV]))
+
+        _, second = self._score(input_params, self._refill_pass(scored_df))
+        self.assertEqual(second[self.CLB], 1.5)
+        self.assertEqual(second[self.CEUV], 0.5)
+
+
 if __name__ == "__main__":
     unittest.main()

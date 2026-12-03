@@ -60,3 +60,33 @@ class Measurement(BaseModel):
             return 0.0 if self.value < 120.0 else 25.0
         else:
             raise ValueError(f"Unknown measurement: {self.name}")
+
+
+# Far side pelvis / lumbar modifiers (Side Impact 4.2.3). Any number of them
+# exceeded costs the -25% once, so together they count as their largest.
+FARSIDE_PELVIS_MODIFIERS = frozenset(
+    {"Fpubic symphysis", "Fy lumbar", "Fz lumbar", "Mx lumbar"}
+)
+
+
+def total_modifier(measurements: List[Measurement]) -> Optional[float]:
+    """Total modifier of ``measurements``, in % of the body region score.
+
+    Modifiers add up, except the far side pelvis / lumbar ones, which count
+    only their largest. None when no measurement has a modifier.
+    """
+    modifiers = []
+    farside_pelvis = []
+    for measurement in measurements:
+        modifier = measurement.modifier
+        if modifier is None:
+            continue
+        if measurement.name in FARSIDE_PELVIS_MODIFIERS:
+            farside_pelvis.append(modifier)
+        else:
+            modifiers.append(modifier)
+    if farside_pelvis:
+        modifiers.append(max(farside_pelvis))
+    if not modifiers:
+        return None
+    return sum(modifiers)

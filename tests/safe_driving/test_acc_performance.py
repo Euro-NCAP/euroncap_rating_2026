@@ -2302,5 +2302,290 @@ class TestFullAvoidanceScoring(TestMatrixScoring):
         )
 
 
+def _acc_row(scenario, vut, prediction, target="0 km/h", impact="50%", tp=None):
+    return {
+        "Scenario": scenario,
+        "Test point": tp or f"({vut}, 4)",
+        "VUT speed": f"{vut} km/h",
+        "Target speed": target,
+        "Impact location": impact,
+        "OEM Prediction": prediction,
+    }
+
+
+class _FirstChoice:
+    """Deterministic stand-in for the random module: always the first item."""
+
+    def __init__(self):
+        self.calls = []
+
+    def choice(self, seq):
+        self.calls.append(list(seq))
+        return seq[0]
+
+
+def _steps(rows):
+    return {
+        row["VUT speed"]: row[acc_performance.VERIFICATION_STEP_COLUMN] for row in rows
+    }
+
+
+INITIAL = acc_performance.VERIFICATION_STEP_INITIAL
+FOLLOW_UP = acc_performance.VERIFICATION_STEP_FOLLOW_UP
+
+
+class TestAssignVerificationSteps(unittest.TestCase):
+    def test_highest_green_highest_orange_and_one_random_are_initial(self):
+        rows = [
+            _acc_row("CCRs straight", 60, "Green"),
+            _acc_row("CCRs straight", 70, "Green"),
+            _acc_row("CCRs straight", 80, "Green"),
+            _acc_row("CCRs straight", 90, "Orange"),
+            _acc_row("CCRs straight", 100, "Orange"),
+        ]
+        rng = _FirstChoice()
+        acc_performance.assign_verification_steps(rows, rng=rng)
+
+        self.assertEqual(
+            _steps(rows),
+            {
+                "60 km/h": INITIAL,  # random pick (first of the others)
+                "70 km/h": FOLLOW_UP,
+                "80 km/h": INITIAL,  # highest Green
+                "90 km/h": FOLLOW_UP,
+                "100 km/h": INITIAL,  # highest Orange
+            },
+        )
+        self.assertEqual(
+            [[r["VUT speed"] for r in seq] for seq in rng.calls],
+            [["60 km/h", "70 km/h", "90 km/h"]],
+        )
+
+    def test_default_rng_draws_exactly_one_random_speed(self):
+        rows = [_acc_row("CMRs curved", v, "Green") for v in (60, 70, 80, 90)]
+        acc_performance.assign_verification_steps(rows)
+        steps = list(_steps(rows).values())
+        self.assertEqual(steps.count(INITIAL), 2)
+        self.assertEqual(_steps(rows)["90 km/h"], INITIAL)
+
+    def test_each_target_speed_block_is_drawn_separately(self):
+        rows = [
+            _acc_row("CCRm", 60, "Green", target="20 km/h"),
+            _acc_row("CCRm", 70, "Green", target="20 km/h"),
+            _acc_row("CCRm", 80, "Green", target="20 km/h"),
+            _acc_row("CCRm", 90, "Green", target="60 km/h", tp="a"),
+            _acc_row("CCRm", 100, "Green", target="60 km/h", tp="b"),
+            _acc_row("CCRm", 110, "Green", target="60 km/h", tp="c"),
+        ]
+        rng = _FirstChoice()
+        acc_performance.assign_verification_steps(rows, rng=rng)
+        self.assertEqual(len(rng.calls), 2)
+        self.assertEqual(
+            _steps(rows),
+            {
+                "60 km/h": INITIAL,
+                "70 km/h": FOLLOW_UP,
+                "80 km/h": INITIAL,
+                "90 km/h": INITIAL,
+                "100 km/h": FOLLOW_UP,
+                "110 km/h": INITIAL,
+            },
+        )
+
+    def test_block_key_holds_scenario_target_speed_and_impact_location(self):
+        self.assertEqual(
+            acc_performance.verification_block_key(
+                _acc_row("CMRm", 70, "Green", target="20 km/h", impact="25%")
+            ),
+            ("CMRm", "20 km/h", "25%"),
+        )
+
+    def test_other_scenarios_are_all_initial(self):
+        rows = [
+            _acc_row(scenario, v, "Green")
+            for scenario in ("CCR cut-in", "CCRb", "CMR cut-out", "CPLA")
+            for v in (60, 70, 80, 90)
+        ]
+        rng = _FirstChoice()
+        acc_performance.assign_verification_steps(rows, rng=rng)
+        self.assertEqual(rng.calls, [])
+        self.assertTrue(
+            all(r[acc_performance.VERIFICATION_STEP_COLUMN] == INITIAL for r in rows)
+        )
+
+    def test_small_blocks_need_no_draw(self):
+        rows = [
+            _acc_row("CCRs curved", 60, "Green"),
+            _acc_row("CCRs curved", 70, "Orange"),
+        ]
+        rng = _FirstChoice()
+        acc_performance.assign_verification_steps(rows, rng=rng)
+        self.assertEqual(rng.calls, [])
+        self.assertEqual(set(_steps(rows).values()), {INITIAL})
+
+    def test_prefer_takes_the_random_speed_from_an_already_tested_row(self):
+        rows = [_acc_row("CMRs straight", v, "Green") for v in (60, 70, 80, 90)]
+        rng = _FirstChoice()
+        acc_performance.assign_verification_steps(
+            rows, rng=rng, prefer=[("CMRs straight", "(70, 4)")]
+        )
+        self.assertEqual(rng.calls, [[rows[1]]])
+        self.assertEqual(
+            _steps(rows),
+            {
+                "60 km/h": FOLLOW_UP,
+                "70 km/h": INITIAL,
+                "80 km/h": FOLLOW_UP,
+                "90 km/h": INITIAL,
+            },
+        )
+
+    def test_prefer_that_does_not_qualify_is_ignored(self):
+        rows = [_acc_row("CMRs straight", v, "Green") for v in (60, 70, 80)]
+        rng = _FirstChoice()
+        # 80 km/h is already the highest Green; another scenario never counts.
+        acc_performance.assign_verification_steps(
+            rows,
+            rng=rng,
+            prefer=[("CMRs straight", "(80, 4)"), ("CCRs straight", "(60, 4)")],
+        )
+        self.assertEqual(rng.calls, [[rows[0], rows[1]]])
+
+
+class TestAccFollowUpRequests(unittest.TestCase):
+    def setUp(self):
+        self.rows = [
+            _acc_row("CCRs curved", 60, "Green"),
+            _acc_row("CCRs curved", 70, "Red"),
+            _acc_row("CCRs curved", 80, "Orange"),
+            _acc_row("CCRs curved", 90, "Green"),
+            _acc_row("CCRs curved", 100, "Orange"),
+        ]
+
+    def _requested(self, measured):
+        return [
+            (req.row["VUT speed"], req.requested_by["VUT speed"])
+            for req in acc_performance.acc_follow_up_requests(self.rows, measured)
+        ]
+
+    def test_miss_requests_the_next_lower_predicted_speed(self):
+        self.assertEqual(
+            self._requested({("CCRs curved", "(90, 4)"): "Orange"}),
+            [("80 km/h", "90 km/h")],
+        )
+
+    def test_red_grey_and_missing_cells_are_skipped(self):
+        # 70 km/h is predicted Red; 65 km/h has no row at all.
+        self.assertEqual(
+            self._requested({("CCRs curved", "(80, 4)"): "Red"}),
+            [("60 km/h", "80 km/h")],
+        )
+
+    def test_met_or_better_prediction_requests_nothing(self):
+        measured = {
+            ("CCRs curved", "(90, 4)"): "Green",
+            ("CCRs curved", "(100, 4)"): "Green",
+        }
+        self.assertEqual(self._requested(measured), [])
+
+    def test_chain_continues_only_through_a_measured_miss(self):
+        measured = {
+            ("CCRs curved", "(100, 4)"): "Red",
+            ("CCRs curved", "(90, 4)"): "Orange",
+        }
+        self.assertEqual(
+            sorted(self._requested(measured)),
+            [("80 km/h", "90 km/h"), ("90 km/h", "100 km/h")],
+        )
+
+    def test_miss_on_the_lowest_speed_requests_nothing(self):
+        self.assertEqual(self._requested({("CCRs curved", "(60, 4)"): "Red"}), [])
+
+    def test_other_scenarios_never_request(self):
+        self.rows = [_acc_row("CCR cut-in", v, "Green") for v in (60, 70)]
+        self.assertEqual(self._requested({("CCR cut-in", "(70, 4)"): "Red"}), [])
+
+
+class TestPreprocessVerificationStep(unittest.TestCase):
+    _create_dfs = TestInputDrivenSelection._create_dfs
+    _make_test_point = TestInputDrivenSelection._make_test_point
+
+    def _points(self):
+        return [
+            self._make_test_point(
+                i,
+                0,
+                **{"VUT speed": f"{v} km/h", "Target speed": "0 km/h"},
+            )
+            for i, v in enumerate((60, 70, 80, 90))
+        ]
+
+    def _preprocess(self, points, input_selected_points=None):
+        def fake_get_test_matrix(_df, matrix_name, *_args, **_kwargs):
+            return points if matrix_name == "CCRs straight" else []
+
+        with patch.object(
+            acc_performance.matrix_processing,
+            "get_test_matrix",
+            side_effect=fake_get_test_matrix,
+        ):
+            return acc_performance.preprocess(
+                self._create_dfs(), input_selected_points=input_selected_points
+            )
+
+    def test_unpinned_pass_draws_steps_on_rows_and_points(self):
+        points, verification_df, _ = self._preprocess(self._points())
+        col = acc_performance.VERIFICATION_STEP_COLUMN
+        columns = list(verification_df.columns)
+        self.assertEqual(columns.index(col) + 1, columns.index("OEM Prediction"))
+
+        matrix = verification_df[verification_df["Scenario"] == "CCRs straight"]
+        self.assertEqual(matrix[col].tolist().count(INITIAL), 2)
+        self.assertEqual(matrix[col].tolist().count(FOLLOW_UP), 2)
+        self.assertEqual([tp.attributes[col] for tp in points], matrix[col].tolist())
+
+    def test_pinned_pass_copies_the_input_step_and_never_draws(self):
+        col = acc_performance.VERIFICATION_STEP_COLUMN
+        pinned = {
+            "CCRs straight": [
+                {"VUT speed": "60 km/h", "Target speed": "0 km/h", col: FOLLOW_UP},
+                {"VUT speed": "90 km/h", "Target speed": "0 km/h", col: INITIAL},
+            ]
+        }
+        with patch.object(acc_performance, "assign_verification_steps") as mock_assign:
+            points, verification_df, _ = self._preprocess(self._points(), pinned)
+        mock_assign.assert_not_called()
+
+        matrix = verification_df[verification_df["Scenario"] == "CCRs straight"]
+        self.assertEqual(matrix[col].tolist(), [FOLLOW_UP, INITIAL])
+        self.assertEqual([tp.attributes[col] for tp in points], [FOLLOW_UP, INITIAL])
+
+    def test_pinned_pass_without_a_step_writes_no_default(self):
+        pinned = {"CCRs straight": [{"VUT speed": "60 km/h", "Target speed": "0 km/h"}]}
+        points, verification_df, _ = self._preprocess(self._points(), pinned)
+        col = acc_performance.VERIFICATION_STEP_COLUMN
+        self.assertNotIn(col, verification_df.columns)
+        self.assertNotIn(col, points[0].attributes)
+
+
+class TestComputeScoreKeepsVerificationStep(unittest.TestCase):
+    def test_column_and_values_survive_scoring(self):
+        col = acc_performance.VERIFICATION_STEP_COLUMN
+        df = pd.DataFrame(
+            {
+                "Category": ["Car-to-Car - Longitudinal", ""],
+                "Scenario": ["CCRs straight", "CCRs straight"],
+                "Test point": ["(2, 4)", "(3, 4)"],
+                "VUT speed": ["60 km/h", "70 km/h"],
+                "Target speed": ["0 km/h", "0 km/h"],
+                col: [INITIAL, FOLLOW_UP],
+                "OEM Prediction": ["Green", "Green"],
+                "Value": [60.0, np.nan],
+            }
+        )
+        result_df, _ = acc_performance.compute_score({"VA - ACC verif.": df})
+        self.assertEqual(result_df[col].tolist(), [INITIAL, FOLLOW_UP])
+
+
 if __name__ == "__main__":
     unittest.main()

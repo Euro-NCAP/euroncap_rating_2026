@@ -4,7 +4,10 @@
 # Licensed under the Apache License 2.0.
 # See http://www.apache.org/licenses/LICENSE-2.0 for details.
 
+import copy
 import random
+import re
+from typing import NamedTuple
 import pandas as pd
 import logging
 from dataclasses import dataclass
@@ -86,18 +89,6 @@ class LoadcaseInfo:
         - num_robustness_tests from robustness layers (if available)
         """
 
-        # Handle subtest case: if self.test_name is in SUBTEST_TO_TEST_DICT, update num_standard_tests using _day and _night
-        is_subtest = False
-        if f"{self.test_name}_day" in data_model.SUBTEST_TO_TEST_DICT:
-            is_subtest = True
-            day_test = f"{self.test_name}_day"
-            night_test = f"{self.test_name}_night"
-            num_day_test = data_model.STANDARD_RANGE_VERIFICATION_TEST_NUM.get(
-                day_test, 0
-            )
-            num_night_test = data_model.STANDARD_RANGE_VERIFICATION_TEST_NUM.get(
-                night_test, 0
-            )
         # Filter out test points that are red or grey
         filtered_test_points = [
             tp
@@ -245,34 +236,14 @@ class LoadcaseInfo:
         )
 
         # Select standard range test points
-        if is_subtest:
-            # Split standard points into day and night based on row index
-            day_points = [
-                tp
-                for tp in filtered_test_points
-                if tp.test_range == matrix_processing.TestRange.STANDARD
-                and 0 <= tp.row <= 5
-            ]
-            night_points = [
-                tp
-                for tp in filtered_test_points
-                if tp.test_range == matrix_processing.TestRange.STANDARD
-                and 6 <= tp.row <= 11
-            ]
-            selected_day = random.sample(day_points, min(num_day_test, len(day_points)))
-            selected_night = random.sample(
-                night_points, min(num_night_test, len(night_points))
-            )
-            selected_standard = selected_day + selected_night
-        else:
-            standard_points = [
-                tp
-                for tp in filtered_test_points
-                if tp.test_range == matrix_processing.TestRange.STANDARD
-            ]
-            selected_standard = random.sample(
-                standard_points, min(self.num_standard_tests, len(standard_points))
-            )
+        standard_points = [
+            tp
+            for tp in filtered_test_points
+            if tp.test_range == matrix_processing.TestRange.STANDARD
+        ]
+        selected_standard = random.sample(
+            standard_points, min(self.num_standard_tests, len(standard_points))
+        )
 
         # Select extended range test points
         extended_points = [
@@ -836,18 +807,47 @@ def meets_half_total(score, total_score):
     return round_half_up(score, 6) >= round_half_up(0.5 * total_score, 6)
 
 
-def _extended_point_score(test_name, tp):
+def meets_quarter_total(score, total_score):
+    """True when score reaches 25% of total_score (same 6 dp quantization as
+    meets_half_total)."""
+    return round_half_up(score, 6) >= round_half_up(0.25 * total_score, 6)
+
+
+_LDC_SCENARIOS = frozenset(
+    scenario
+    for scenarios in data_model.STAGE_SUBELEMENT_TO_LOADCASES["LDC"].values()
+    for scenario in scenarios
+)
+
+
+def _extended_point_score(test_name, tp, bsm_passed=True):
     # LDC §5.3.2: in the ELK overtaking extended range an orange (BSM) cell
     # earns 0.5 point, not the 1.0 every other non-red extended cell earns.
+    # LDC §5.1: only when Blind Spot Monitoring passes; otherwise it earns 0.
     if test_name in _ELK_OV_TESTS and tp.color == common.PredictionColor.ORANGE:
-        return 0.5
+        return 0.5 if bsm_passed else 0.0
     return tp.predicted_score
 
 
-def compute_predicted_score(test_name, test_points):
+def _blind_spot_monitoring_passed(verification_df):
+    """Whether the verif. sheet's Blind Spot Monitoring row is PASS.
+
+    A blank or FAIL value fails (as in the Lab Assessment Sheet). A sheet
+    without the row (generated before the row existed) passes, so it scores
+    as it did then.
+    """
+    if verification_df is None or "Scenario" not in verification_df.columns:
+        return True
+    rows = verification_df[verification_df["Scenario"] == "Blind Spot Monitoring"]
+    if rows.empty:
+        return True
+    return str(rows.iloc[0].get("Value")).strip().lower() == "pass"
+
+
+def compute_predicted_score(test_name, test_points, bsm_passed=True):
 
     extended_score_sum = sum(
-        _extended_point_score(test_name, tp)
+        _extended_point_score(test_name, tp, bsm_passed)
         for tp in test_points
         if tp.test_range == matrix_processing.TestRange.EXTENDED
     )
@@ -1064,20 +1064,52 @@ def collect_cpla_cbla_coherence_mismatches(test_points):
 _AEB_DUPLICATE_OVERLAP_SPEEDS = {"50 km/h", "60 km/h"}
 
 
+def _aeb_duplicate_matrix_rows(test_points, test_name):
+    """The 0-based matrix rows of *test_points* that sit in the choice band
+    at 50 or 60 km/h and declare AEB (sorted).
+
+    For CPLA these rows duplicate the fixed band's row at the same speed.
+    For CBLA they are separate test points (Target speed 20 km/h, not 15
+    km/h) and are never collapsed any more; report_writer still uses this
+    rule to recognise prediction frames collapsed by older versions.
+    """
+    rows = set()
+    for tp in test_points:
+        if tp.color == common.PredictionColor.GREY:
+            continue  # not selected by the OEM, nothing to collapse
+
+        function = str(tp.attributes.get("Function", "")).strip().upper()
+        if function != "AEB":
+            continue  # FCW (or unset): kept as-is
+
+        if tp.attributes.get("VUT speed") not in _AEB_DUPLICATE_OVERLAP_SPEEDS:
+            continue
+
+        if not matrix_processing.is_fcw_declared_as_aeb(tp, test_name):
+            continue  # this is the fixed-band row itself, not the duplicate
+
+        rows.add(tp.row)
+    return sorted(rows)
+
+
 def collapse_cpla_cbla_aeb_duplicate_rows(prediction_df, test_points, test_name):
     """
-    Per the collapse-and-promote rule: for each of 50
-    and 60 km/h independently, if the choice band's row (grey-cell Function
+    Per the collapse-and-promote rule (CPLA only): for each of 50 and 60
+    km/h independently, if the choice band's row (grey-cell Function
     dropdown) declares AEB, it duplicates the fixed band's original-AEB row
     at that speed -- delete the choice-band row entirely. The fixed-band
     row's own extended-range 25% IL cell is promoted to standard range to
-    compensate (see matrix_processing.classify_cpla_rows /
-    classify_cbla_rows, which derive that promotion from the resulting row
-    shape, not from anything this function writes).
+    compensate (see matrix_processing.classify_cpla_rows, which derives
+    that promotion from the resulting row shape, not from anything this
+    function writes).
+
+    CBLA is never collapsed: its choice-band rows run at Target speed 20
+    km/h, the fixed band at 15 km/h, so they are separate test points. For
+    "CBLA" this returns the frame unchanged with no removed rows.
 
     A choice-band row left on FCW is a genuine warning test and is kept
-    untouched -- the decision is per speed, not all-or-nothing, so a CPLA/
-    CBLA matrix can end up with 0, 1, or 2 rows fewer.
+    untouched -- the decision is per speed, not all-or-nothing, so a CPLA
+    matrix can end up with 0, 1, or 2 rows fewer.
 
     Args:
         prediction_df: the full prediction sheet DataFrame (spans multiple
@@ -1104,23 +1136,10 @@ def collapse_cpla_cbla_aeb_duplicate_rows(prediction_df, test_points, test_name)
         return prediction_df, [], None
     start_row = matrix_indices["start_row"]
 
-    rows_to_drop = set()
-    for tp in test_points:
-        if tp.color == common.PredictionColor.GREY:
-            continue  # not selected by the OEM, nothing to collapse
+    if "CBLA" in test_name:
+        return prediction_df, [], start_row
 
-        function = str(tp.attributes.get("Function", "")).strip().upper()
-        if function != "AEB":
-            continue  # FCW (or unset): kept as-is
-
-        if tp.attributes.get("VUT speed") not in _AEB_DUPLICATE_OVERLAP_SPEEDS:
-            continue
-
-        if not matrix_processing.is_fcw_declared_as_aeb(tp, test_name):
-            continue  # this is the fixed-band row itself, not the duplicate
-
-        rows_to_drop.add(tp.row)
-
+    rows_to_drop = _aeb_duplicate_matrix_rows(test_points, test_name)
     if not rows_to_drop:
         return prediction_df, [], start_row
 
@@ -1130,9 +1149,9 @@ def collapse_cpla_cbla_aeb_duplicate_rows(prediction_df, test_points, test_name)
         "Collapsed %d duplicate AEB row(s) for %s: matrix rows %s.",
         len(rows_to_drop),
         test_name,
-        sorted(rows_to_drop),
+        rows_to_drop,
     )
-    return updated_df, sorted(rows_to_drop), start_row
+    return updated_df, rows_to_drop, start_row
 
 
 def _get_raw_input_parameter(input_parameters_df, parameter_name):
@@ -1314,8 +1333,12 @@ def add_dooring_columns(test_points, vehicle_response_enum):
 
 
 def preprocess_stage_subelement(
-    dfs, stage_element_name, subelement_name, input_selected_points=None
+    dfs, stage_element_name, subelement_name, input_selected_points=None, protocol=None
 ):
+    """protocol: rating protocol; None reads the marker in dfs["Version"] and
+    falls back to Euro NCAP. Only Euro NCAP draws the LSC verification order
+    (assign_lsc_verification_steps), and only when no points are pinned."""
+    protocol = common.resolve_protocol(protocol, dfs=dfs)
     sheet_prefix = get_sheet_prefix(stage_element_name, subelement_name)
     robustness_sheet_name = f"{sheet_prefix} robust. pred."
     prediction_sheet_name = f"{sheet_prefix} pred."
@@ -1333,6 +1356,9 @@ def preprocess_stage_subelement(
     test_points_df = pd.DataFrame()
 
     test_point_rows = []
+    # (row, point) of every standard row, to copy the drawn LSC step onto
+    # the point's attributes.
+    standard_row_points = []
 
     if subelement_name == "Pedestrian & cyclist":
         subelement_name = "Ped & Cyc"
@@ -1349,7 +1375,6 @@ def preprocess_stage_subelement(
 
     selected_points_dict = {}
     selected_robustness_dict = {}
-    selected_day_robustness = None
     # Cumulative count of rows already collapsed out of prediction_sheet_name
     # earlier in this loop (e.g. by CPLA day, before CPLA night/CBLA are
     # reached) -- CPLA day/night/CBLA share one sheet, top to bottom, so a
@@ -1506,14 +1531,7 @@ def preprocess_stage_subelement(
             selected_robustness = "N/A"
             selected_info.verification_condition = "N/A"
         else:
-            if "_day" in loadcase_info.test_name:
-                selected_day_robustness = selected_info.selected_robustness_layer
-                selected_robustness = selected_info.selected_robustness_layer
-            if "_night" in loadcase_info.test_name:
-                selected_robustness = selected_day_robustness
-                selected_day_robustness = None
-            else:
-                selected_robustness = selected_info.selected_robustness_layer
+            selected_robustness = selected_info.selected_robustness_layer
 
         selected_robustness_dict[loadcase_info.test_name] = selected_robustness
 
@@ -1562,6 +1580,7 @@ def preprocess_stage_subelement(
                 row["Expected value baseline"] = "v_impact_baseline"
                 row["Value baseline"] = float("nan")
             test_point_rows.append(row)
+            standard_row_points.append((row, point))
 
         for point in selected_extended_points:
             row = {
@@ -1611,6 +1630,20 @@ def preprocess_stage_subelement(
         selected_points_dict[loadcase_info.test_name] = (
             selected_standard_points + selected_extended_points
         )
+
+    # A pinned selection carries its own step (copied from the input like
+    # any other key) and is never drawn again.
+    if (
+        stage_subelement_key == data_model.StageSubelementKey.LSC
+        and input_selected_points is None
+        and protocol == common.DEFAULT_PROTOCOL
+    ):
+        assign_lsc_verification_steps(test_point_rows)
+        for row, point in standard_row_points:
+            if VERIFICATION_STEP_COLUMN in row:
+                point.attributes[VERIFICATION_STEP_COLUMN] = row[
+                    VERIFICATION_STEP_COLUMN
+                ]
 
     test_points_df = pd.DataFrame(test_point_rows)
     # Remove "Verification condition" columns if all values are NaN
@@ -1755,6 +1788,27 @@ class LoadcaseScore:
     claimed_layers: set = None
     robustness_score_per_layer: float = 0.0
     robustness_not_calculated: bool = False
+    # Per-scenario scores folded into a merged entry (e.g. ELK OvU + OvI),
+    # in merge order. None for an unmerged scenario.
+    parts: list = None
+
+
+def _merge_loadcase_score(existing, new):
+    """Fold ``new`` into the merged entry ``existing``, keeping both parts."""
+    if existing.parts is None:
+        existing.parts = [copy.copy(existing)]
+    existing.parts.append(new)
+    existing.standard_score += new.standard_score
+    existing.extended_score += new.extended_score
+    existing.robustness_layer_score += new.robustness_layer_score
+    existing.robustness_not_calculated |= new.robustness_not_calculated
+
+
+def _cross_scenario_units(loadcase_name, score):
+    """Scenarios the cross-scenario rule counts and reduces for one entry."""
+    if loadcase_name in data_model.SEPARATE_SCENARIO_MERGES and score.parts:
+        return score.parts
+    return [score]
 
 
 def _set_stage_subelement_scores_to_zero(
@@ -1786,15 +1840,17 @@ def apply_cross_scenario_robustness_rule(loadcase_score_dict):
     for stage_element, subelement_dict in loadcase_score_dict.items():
         for stage_subelement, scenario_dict in subelement_dict.items():
             for loadcase_name, score in scenario_dict.items():
-                if score.robustness_layer_failed and score.tested_robustness_layer:
-                    partner = data_model.SUBTEST_TO_COLLISION_PARTNER.get(loadcase_name)
-                    if partner:
+                partner = data_model.SUBTEST_TO_COLLISION_PARTNER.get(loadcase_name)
+                if not partner:
+                    continue
+                for unit in _cross_scenario_units(loadcase_name, score):
+                    if unit.robustness_layer_failed and unit.tested_robustness_layer:
                         failure_counts[
                             (
                                 stage_element,
                                 stage_subelement,
                                 partner,
-                                score.tested_robustness_layer,
+                                unit.tested_robustness_layer,
                             )
                         ] += 1
 
@@ -1821,20 +1877,30 @@ def apply_cross_scenario_robustness_rule(loadcase_score_dict):
         for loadcase_name, score in scenario_dict.items():
             if data_model.SUBTEST_TO_COLLISION_PARTNER.get(loadcase_name) != partner:
                 continue
-            if score.n_applicable == 0:
+            units = _cross_scenario_units(loadcase_name, score)
+            delta = 0.0
+            for unit in units:
+                if unit.n_applicable == 0:
+                    continue
+                # Already accounted for: this scenario's own tested layer is the same one
+                if (
+                    unit.robustness_layer_failed
+                    and unit.tested_robustness_layer == layer
+                ):
+                    continue
+                # No reduction if the layer was not claimed in this scenario
+                if unit.claimed_layers is None or layer not in unit.claimed_layers:
+                    continue
+                # Each layer is worth total_robustness_score/n_applicable (stored as robustness_score_per_layer).
+                old_rob = unit.robustness_layer_score
+                new_rob = max(0.0, old_rob - unit.robustness_score_per_layer)
+                unit.robustness_layer_score = new_rob
+                delta += old_rob - new_rob
+            if delta == 0.0:
                 continue
-            # Already accounted for: this scenario's own tested layer is the same one
-            if score.robustness_layer_failed and score.tested_robustness_layer == layer:
-                continue
-            # No reduction if the layer was not claimed in this scenario
-            if score.claimed_layers is None or layer not in score.claimed_layers:
-                continue
-            # Each layer is worth total_robustness_score/n_applicable (stored as robustness_score_per_layer).
-            reduction = score.robustness_score_per_layer
-            old_rob = score.robustness_layer_score
-            new_rob = max(0.0, old_rob - reduction)
-            delta = old_rob - new_rob
-            score.robustness_layer_score = new_rob
+            if units[0] is not score:
+                # Merged entry: its robustness is the sum of the reduced parts.
+                score.robustness_layer_score -= delta
             score.total_score -= delta
             logger.info(
                 "  -> Reduced robustness score for '%s' by %.4f "
@@ -2025,6 +2091,16 @@ def compute_loadcase_score(
     # the Standard Range of that category
     total_standard_score = data_model.TOTAL_SCORES[subtest_name]["Standard"]
 
+    # LDC §5.3.2: Extended Range points need >=25% of the Standard Range
+    # total awarded, per scenario.
+    if subtest_name in _LDC_SCENARIOS and not meets_quarter_total(
+        standard_final_score, total_standard_score
+    ):
+        extended_final_score = 0.0
+        logger.info(
+            f"[!!!] Standard final score {standard_final_score} is below 25% of the total standard score {total_standard_score}. Setting the extended score to 0."
+        )
+
     if not meets_half_total(standard_final_score, total_standard_score):
         robustness_layer_score.total_score = 0.0
         logger.info(
@@ -2127,15 +2203,329 @@ def _resolve_dooring_door(test_point, row_key):
     return DRIVER_DOOR
 
 
+# --- LSC verification order (Euro NCAP LSC v1.2 4.2) -----------------------
+# The lab first tests the starting cells ("Initial"); every other cell with a
+# verification row is "Follow-up" and only tested when a result asks for it.
+# All functions below take verification rows (dicts keyed by the sheet's
+# column names) and are pure: no randomness, no I/O. Cells are keyed by
+# "Test point", whose (row, col) is the cell's position in the prediction
+# matrix (CBNAO's "d" is the matrix row and is not on the sheet).
+
+VERIFICATION_STEP_COLUMN = common.VERIFICATION_STEP_COLUMN
+VERIFICATION_STEP_INITIAL = common.VERIFICATION_STEP_INITIAL
+VERIFICATION_STEP_FOLLOW_UP = common.VERIFICATION_STEP_FOLLOW_UP
+
+LSC_CAR_PTW_SCENARIOS = frozenset(
+    {"CCCscp SfS", "CMCscp SfS", "CCFtap SfS", "CMFtap SfS"}
+)
+LSC_VERIFICATION_STEP_SCENARIOS = LSC_CAR_PTW_SCENARIOS | frozenset(
+    {"CPMRCm", "CPMRCs", "CPMFC", "CBNAO SfS", "CBDA"}
+)
+
+# Why a follow-up is requested.
+TRIGGER_PASSED = "passed"
+TRIGGER_IMPACT = "impact"
+TRIGGER_NOT_MET = "not_met"
+
+# Scenarios whose starting and follow-up cells are fixed grid positions:
+# (position column, starting values, follow-up value, block axis). The block
+# axis is the matrix axis a follow-up stays on: CPMRCm follows up at the same
+# speed (matrix column), the others in the same matrix row (VUT speed for
+# CPMRCs, d for CPMFC and CBNAO). Positions are protocol values, not the
+# extremes of the claimed rows: a starting cell that is not claimed has no
+# row and is simply not tested.
+_LSC_POSITION_RULES = {
+    "CPMRCm": ("Gap", (1.0, 2.0), 1.5, "col"),
+    "CPMRCs": ("Impact location", (25.0, 75.0), 50.0, "row"),
+    "CPMFC": ("Impact location", (25.0, 75.0), 50.0, "row"),
+    "CBNAO SfS": ("Target speed", (10.0, 20.0), 15.0, "row"),
+}
+# CBDA starts at the four corners: shortest and largest gap, lowest and
+# highest target speed.
+_CBDA_CORNER_GAPS = (0.5, 2.0)
+_CBDA_CORNER_SPEEDS = (10.0, 20.0)
+
+
+class LscFollowUpRequest(NamedTuple):
+    """A row to test next, the row whose result asks for it, and why
+    (TRIGGER_PASSED, TRIGGER_IMPACT or TRIGGER_NOT_MET)."""
+
+    row: dict
+    requested_by: dict
+    trigger: str
+
+
+class ConsideredFailed(NamedTuple):
+    """A Car & PTW row considered failed, and the lower-speed row that failed."""
+
+    row: dict
+    failed_by: dict
+
+
+def _lsc_text(row, key) -> str:
+    value = row.get(key)
+    return "" if _is_blank_attribute(value) else str(value).strip()
+
+
+def _lsc_number(value):
+    """First number in a cell such as "10 km/h ", "1.50 m" or "25%"."""
+    if _is_blank_attribute(value):
+        return None
+    match = re.search(r"-?\d+(?:\.\d+)?", str(value))
+    return float(match.group(0)) if match else None
+
+
+def _lsc_grid(row):
+    """(row, col) of the cell in the prediction matrix, from "Test point"."""
+    match = re.fullmatch(r"\(\s*(\d+)\s*,\s*(\d+)\s*\)", _lsc_text(row, "Test point"))
+    return (int(match.group(1)), int(match.group(2))) if match else None
+
+
+def _lsc_oem_color(row):
+    try:
+        return common.PredictionColor(_lsc_text(row, "OEM Prediction").lower())
+    except ValueError:
+        return None
+
+
+def _lsc_row_test_point(row):
+    grid = _lsc_grid(row) or (0, 0)
+    return matrix_processing.TestPoint(
+        row=grid[0],
+        col=grid[1],
+        color=_lsc_oem_color(row),
+        test_range=matrix_processing.TestRange.STANDARD,
+        attributes={k: v for k, v in row.items() if not _is_blank_attribute(v)},
+    )
+
+
+def _is_lsc_corner_case_row(row) -> bool:
+    return is_lsc_corner_case(_lsc_text(row, "Scenario"), _lsc_row_test_point(row))
+
+
+def lsc_verification_row_colour(row, vehicle_response=None):
+    """Colour of one LSC verification row from its result, with the same
+    rules compute-score applies; None when the row has no Value yet.
+
+    vehicle_response (data_model.VehicleResponse) is the workbook-level
+    fallback for a CBDA row whose "Type of system" is blank.
+    """
+    value = _parse_optional_float(row.get("Value"))
+    if value is None:
+        return None
+    scenario = _lsc_text(row, "Scenario")
+    if scenario == "CPMFC":
+        return _compute_cpmfc_color(
+            value, _parse_optional_float(row.get("Value baseline"))
+        )
+    test_point = _lsc_row_test_point(row)
+    computed_test_point = matrix_processing.ComputedTestPoint(
+        test_name=scenario,
+        test_point=test_point,
+        value=round_half_up(value, 2),
+    )
+    if scenario == "CBDA":
+        row_key = f"{scenario}_{_lsc_text(row, 'Test point')}"
+        return computed_test_point.get_lsc_computed_color(
+            _resolve_dooring_type_of_system(test_point, vehicle_response, row_key),
+            _resolve_dooring_door(test_point, row_key),
+        )
+    return computed_test_point.get_lsc_computed_color()
+
+
+def _lsc_car_ptw_ladders(rows) -> dict:
+    """Car & PTW rows per scenario, Corner Cases left out, sorted by target
+    speed value (ascending)."""
+    ladders = {}
+    for row in rows:
+        scenario = _lsc_text(row, "Scenario")
+        if scenario not in LSC_CAR_PTW_SCENARIOS or _is_lsc_corner_case_row(row):
+            continue
+        if _lsc_number(row.get("Target speed")) is None:
+            continue
+        ladders.setdefault(scenario, []).append(row)
+    for ladder in ladders.values():
+        ladder.sort(key=lambda r: _lsc_number(r.get("Target speed")))
+    return ladders
+
+
+def _is_lsc_starting_row(row, car_ptw_ladders) -> bool:
+    scenario = _lsc_text(row, "Scenario")
+    if scenario in LSC_CAR_PTW_SCENARIOS:
+        ladder = car_ptw_ladders.get(scenario, [])
+        return bool(ladder) and ladder[0] is row
+    if scenario == "CBDA":
+        return (
+            _lsc_number(row.get("Gap")) in _CBDA_CORNER_GAPS
+            and _lsc_number(row.get("Target speed")) in _CBDA_CORNER_SPEEDS
+        )
+    column, starting_values, _, _ = _LSC_POSITION_RULES[scenario]
+    return _lsc_number(row.get(column)) in starting_values
+
+
+def assign_lsc_verification_steps(rows: list) -> list:
+    """Write VERIFICATION_STEP_COLUMN on every LSC row dict (in place) and
+    return the rows. Deterministic.
+
+    "Initial": Car & PTW the lowest claimed speed; CPMRCm the 1.00 m and
+    2.00 m gaps; CPMRCs and CPMFC 25 % and 75 %; CBNAO SfS the lowest and
+    highest speed in every d; CBDA the four corners. Every other LSC row is
+    "Follow-up". Corner Cases (CMCscp/CMFtap above 60 km/h) are never in the
+    order and are left untouched, as are rows of other scenarios.
+    """
+    ladders = _lsc_car_ptw_ladders(rows)
+    for row in rows:
+        if _lsc_text(row, "Scenario") not in LSC_VERIFICATION_STEP_SCENARIOS:
+            continue
+        if _is_lsc_corner_case_row(row):
+            continue
+        row[VERIFICATION_STEP_COLUMN] = (
+            VERIFICATION_STEP_INITIAL
+            if _is_lsc_starting_row(row, ladders)
+            else VERIFICATION_STEP_FOLLOW_UP
+        )
+    return rows
+
+
+def lsc_considered_failed(rows: list) -> list:
+    """Car & PTW rows considered failed (LSC v1.2 4.2: after a failed test,
+    "the remaining test cases will be considered as failed"), as
+    ConsideredFailed tuples: every claimed speed above the lowest row that
+    came out Red. Corner Cases are never considered failed.
+    """
+    result = []
+    for ladder in _lsc_car_ptw_ladders(rows).values():
+        failed_by = next(
+            (
+                row
+                for row in ladder
+                if lsc_verification_row_colour(row) == common.PredictionColor.RED
+            ),
+            None,
+        )
+        if failed_by is None:
+            continue
+        failed_speed = _lsc_number(failed_by.get("Target speed"))
+        result.extend(
+            ConsideredFailed(row=row, failed_by=failed_by)
+            for row in ladder
+            if _lsc_number(row.get("Target speed")) > failed_speed
+        )
+    return result
+
+
+def lsc_follow_up_requests(rows: list, vehicle_response=None) -> list:
+    """Rows the protocol asks to test next, as LscFollowUpRequest tuples.
+
+    Every row with a result takes part; a request only goes to a cell that
+    has a row. Rules (LSC v1.2 4.2):
+    - Car & PTW: a pass requests the next claimed speed up, unless that row
+      is considered failed (lsc_considered_failed).
+    - CPMRCm: an impact at 1.00 or 2.00 m requests 1.50 m at that speed.
+    - CPMRCs: an impact at 25 or 75 % requests 50 % at that VUT speed.
+    - CPMFC: any impact at 25 or 75 % (Value > 0, even when the mitigation
+      keeps it Green) requests 50 % at that d.
+    - CBNAO SfS: an impact at the lowest or highest speed requests the middle
+      speed at that d.
+    - CBDA: a result worse than predicted requests its up, down, left and
+      right neighbours; the chain goes on through each neighbour's own miss.
+    A cell asked for by two rows appears once per requesting row.
+    vehicle_response: see lsc_verification_row_colour.
+    """
+    requests = []
+    considered_failed = {id(cf.row) for cf in lsc_considered_failed(rows)}
+
+    for ladder in _lsc_car_ptw_ladders(rows).values():
+        for position, row in enumerate(ladder):
+            if id(row) in considered_failed:
+                continue
+            if lsc_verification_row_colour(row) != common.PredictionColor.GREEN:
+                continue
+            speed = _lsc_number(row.get("Target speed"))
+            higher = [
+                r
+                for r in ladder[position + 1 :]
+                if _lsc_number(r.get("Target speed")) > speed
+            ]
+            if higher and id(higher[0]) not in considered_failed:
+                requests.append(LscFollowUpRequest(higher[0], row, TRIGGER_PASSED))
+
+    for row in rows:
+        scenario = _lsc_text(row, "Scenario")
+        rule = _LSC_POSITION_RULES.get(scenario)
+        if rule is None:
+            continue
+        column, starting_values, follow_up_value, block_axis = rule
+        if _lsc_number(row.get(column)) not in starting_values:
+            continue
+        if scenario == "CPMFC":
+            value = _parse_optional_float(row.get("Value"))
+            impact = value is not None and value > 0
+        else:
+            impact = lsc_verification_row_colour(row) == common.PredictionColor.RED
+        grid = _lsc_grid(row)
+        if not impact or grid is None:
+            continue
+        axis = 1 if block_axis == "col" else 0
+        target = next(
+            (
+                r
+                for r in rows
+                if _lsc_text(r, "Scenario") == scenario
+                and _lsc_grid(r) is not None
+                and _lsc_grid(r)[axis] == grid[axis]
+                and _lsc_number(r.get(column)) == follow_up_value
+            ),
+            None,
+        )
+        if target is not None:
+            requests.append(LscFollowUpRequest(target, row, TRIGGER_IMPACT))
+
+    cbda_cells = {
+        _lsc_grid(row): row
+        for row in rows
+        if _lsc_text(row, "Scenario") == "CBDA" and _lsc_grid(row) is not None
+    }
+    rank = data_model.LSC_COLOR_RANK
+    for (grid_row, grid_col), row in cbda_cells.items():
+        colour = lsc_verification_row_colour(row, vehicle_response)
+        predicted = _lsc_oem_color(row)
+        if colour is None or predicted not in rank:
+            continue
+        if rank.get(colour, 0.0) >= rank[predicted]:
+            continue
+        for neighbour in (
+            (grid_row - 1, grid_col),
+            (grid_row + 1, grid_col),
+            (grid_row, grid_col - 1),
+            (grid_row, grid_col + 1),
+        ):
+            if neighbour in cbda_cells:
+                requests.append(
+                    LscFollowUpRequest(cbda_cells[neighbour], row, TRIGGER_NOT_MET)
+                )
+
+    return requests
+
+
 def compute_lsc_loadcase_score(
     loadcase_name,
     test_points_df_dict,
     input_parameters_df,
     all_test_points,
     matrix_total_cells,
+    protocol=None,
 ):
+    """Score one LSC scenario.
+
+    protocol: under Euro NCAP (the default), when the verification sheet
+    carries the VERIFICATION_STEP_COLUMN, Car & PTW rows considered failed
+    (lsc_considered_failed) score Red with or without a Value. Sheets
+    preprocessed without the column, and other protocols, score as before.
+    """
 
     computed_color_dict = {}
+    considered_failed_cells = set()
 
     if loadcase_name == "CBDA" and common.is_not_applicable(
         _get_raw_input_parameter(input_parameters_df, "Vehicle response")
@@ -2183,6 +2573,15 @@ def compute_lsc_loadcase_score(
         test_points, computed_info_dict = read_test_points(
             test_points_df_dict[loadcase_name], preserve_none=True
         )
+        verification_df = test_points_df_dict[loadcase_name]
+        if (
+            common.normalize_protocol(protocol) == common.DEFAULT_PROTOCOL
+            and VERIFICATION_STEP_COLUMN in verification_df.columns
+        ):
+            considered_failed_cells = {
+                _lsc_grid(cf.row)
+                for cf in lsc_considered_failed(verification_df.to_dict("records"))
+            }
         # Cells with no verification row (grey, red and Corner Cases are
         # never selected) were not verified, so their OEM prediction stands,
         # as in the branch above. They have no Value and go through the
@@ -2250,7 +2649,13 @@ def compute_lsc_loadcase_score(
             computed_color_dict[row_key] = common.PredictionColor.GREY
             continue
 
-        if value is None:
+        if (test_point.row, test_point.col) in considered_failed_cells:
+            # LSC v1.2 4.2: a lower speed failed, so this one is considered
+            # failed whatever its Value or prediction.
+            scaling = color_score_map[common.PredictionColor.RED]
+            computed_color_dict[row_key] = common.PredictionColor.RED
+            logger.debug("LSC %s | considered failed | scaling: %.2f", row_key, scaling)
+        elif value is None:
             # Value not specified: use OEM prediction color weight directly.
             # CBDA deliberately shares this branch: a blank type *and* a
             # blank value keep today's behaviour, scoring on the OEM
@@ -2352,7 +2757,10 @@ def load_verification_sheet_with_bg_colors(input_file, sheet_name):
     return df_combined
 
 
-def compute_stage_score(dfs, stage_info, loadcase_score_dict):
+def compute_stage_score(dfs, stage_info, loadcase_score_dict, protocol=None):
+    """protocol: rating protocol (see compute_lsc_loadcase_score); None
+    reads the marker in dfs["Version"] and falls back to Euro NCAP."""
+    protocol = common.resolve_protocol(protocol, dfs=dfs)
     stage_element = stage_info["Stage element"]
     stage_subelement = stage_info["Stage subelement"]
     logger.debug(f"Stage info: {stage_info}")
@@ -2417,6 +2825,7 @@ def compute_stage_score(dfs, stage_info, loadcase_score_dict):
     verification_test_df = data_model.get_test_point_df_from_verification_df(
         all_verification_df, sheet_prefix
     )
+    bsm_passed = _blind_spot_monitoring_passed(all_verification_df)
     logger.debug(f" sheet_prefix: {sheet_prefix}")
     logger.debug(
         f"Columns in verification_test_df: {verification_test_df.columns.tolist()}"
@@ -2498,6 +2907,7 @@ def compute_stage_score(dfs, stage_info, loadcase_score_dict):
                 input_parameters_df,
                 all_test_points,
                 matrix_total_cells=matrix_indices["n_rows"] * matrix_indices["n_cols"],
+                protocol=protocol,
             )
             score_test_name = loadcase_name
             for row_key, computed_color in lsc_computed_color_dict.items():
@@ -2681,7 +3091,9 @@ def compute_stage_score(dfs, stage_info, loadcase_score_dict):
                 )
 
                 predicted_standard_score, predicted_extended_score = (
-                    compute_predicted_score(subtest_name, all_test_points)
+                    compute_predicted_score(
+                        subtest_name, all_test_points, bsm_passed=bsm_passed
+                    )
                 )
 
                 logger.debug(
@@ -2794,18 +3206,10 @@ def compute_stage_score(dfs, stage_info, loadcase_score_dict):
             logger.debug(
                 f"Previous score: {loadcase_score_dict[stage_element][stage_subelement][score_test_name]}"
             )
-            loadcase_score_dict[stage_element][stage_subelement][
-                score_test_name
-            ].standard_score += loadcase_score.standard_score
-            loadcase_score_dict[stage_element][stage_subelement][
-                score_test_name
-            ].extended_score += loadcase_score.extended_score
-            loadcase_score_dict[stage_element][stage_subelement][
-                score_test_name
-            ].robustness_layer_score += loadcase_score.robustness_layer_score
-            loadcase_score_dict[stage_element][stage_subelement][
-                score_test_name
-            ].robustness_not_calculated |= loadcase_score.robustness_not_calculated
+            _merge_loadcase_score(
+                loadcase_score_dict[stage_element][stage_subelement][score_test_name],
+                loadcase_score,
+            )
             logger.debug(
                 f"Updated score: {loadcase_score_dict[stage_element][stage_subelement][score_test_name]}"
             )

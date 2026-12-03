@@ -4,7 +4,7 @@
 # Licensed under the Apache License 2.0.
 # See http://www.apache.org/licenses/LICENSE-2.0 for details.
 
-from typing import Dict
+from typing import Dict, NamedTuple
 import copy
 import pandas as pd
 from euroncap_rating_2026 import common
@@ -38,6 +38,143 @@ BRAKING_SCENARIOS = {"CCRb", "CMRb"}
 # Car-to-VRU expects a speed reduction instead, so its rows show "-".
 FULL_AVOIDANCE_COLUMN = "Full avoidance"
 NOT_APPLICABLE_CELL = "-"
+
+# Vehicle Assistance "Test selection": in these scenarios the lab first tests
+# the highest Green speed, the highest Orange speed and one random speed
+# ("Initial"); the other predicted speeds are only tested after a missed
+# prediction ("Follow-up"). Every row of the other ACC scenarios is "Initial".
+VERIFICATION_STEP_COLUMN = common.VERIFICATION_STEP_COLUMN
+VERIFICATION_STEP_INITIAL = common.VERIFICATION_STEP_INITIAL
+VERIFICATION_STEP_FOLLOW_UP = common.VERIFICATION_STEP_FOLLOW_UP
+VERIFICATION_STEP_SCENARIOS = frozenset(
+    {
+        "CCRs straight",
+        "CCRs curved",
+        "CCRm",
+        "CMRs straight",
+        "CMRs curved",
+        "CMRm",
+    }
+)
+_COLOUR_RANK = {"green": 2, "orange": 1, "red": 0}
+
+
+class FollowUpRequest(NamedTuple):
+    """A row the protocol asks to test next, and the missed row asking for it."""
+
+    row: dict
+    requested_by: dict
+
+
+def verification_block_key(row) -> tuple:
+    """The speed ladder a row belongs to: (Scenario, Target speed, Impact
+    location). CCRm and CMRm have one block per target speed; the impact
+    location keeps two predicted columns, if any, on separate ladders."""
+    return tuple(
+        str(row.get(key, "")).strip()
+        for key in ("Scenario", "Target speed", "Impact location")
+    )
+
+
+def _row_key(row) -> tuple:
+    return (
+        str(row.get("Scenario", "")).strip(),
+        str(row.get("Test point", "")).strip(),
+    )
+
+
+def _vut_speed(row) -> int | None:
+    match = re.search(r"(\d+)", str(row.get("VUT speed", "")))
+    return int(match.group(1)) if match else None
+
+
+def _predicted_colour(row) -> str:
+    return str(row.get("OEM Prediction", "")).strip().lower()
+
+
+def _ladders(rows) -> dict:
+    """Green/Orange rows of the selection scenarios with a readable speed,
+    grouped by block and sorted by VUT speed (ascending)."""
+    ladders = {}
+    for row in rows:
+        if str(row.get("Scenario", "")).strip() not in VERIFICATION_STEP_SCENARIOS:
+            continue
+        if _predicted_colour(row) not in ("green", "orange"):
+            continue
+        if _vut_speed(row) is None:
+            continue
+        ladders.setdefault(verification_block_key(row), []).append(row)
+    for ladder in ladders.values():
+        ladder.sort(key=_vut_speed)
+    return ladders
+
+
+def assign_verification_steps(rows: list, *, rng=None, prefer=None) -> list:
+    """Write VERIFICATION_STEP_COLUMN on every row dict (in place) and return
+    the rows.
+
+    Per block of the selection scenarios, the highest Green speed, the highest
+    Orange speed and one random other Green/Orange speed are "Initial"; the
+    rest is "Follow-up". Rows of every other scenario are "Initial".
+
+    rng: object with a ``choice`` method; defaults to the ``random`` module,
+    so the random speed cannot be derived from the rows.
+    prefer: iterable of (Scenario, Test point). When one or more of them
+    qualify as the random speed of a block, the pick is made among them.
+    """
+    rng = random if rng is None else rng
+    preferred = {(str(s).strip(), str(t).strip()) for s, t in (prefer or ())}
+
+    for row in rows:
+        in_selection = (
+            str(row.get("Scenario", "")).strip() in VERIFICATION_STEP_SCENARIOS
+        )
+        row[VERIFICATION_STEP_COLUMN] = (
+            VERIFICATION_STEP_FOLLOW_UP if in_selection else VERIFICATION_STEP_INITIAL
+        )
+
+    for ladder in _ladders(rows).values():
+        initial = []
+        for colour in ("green", "orange"):
+            same_colour = [row for row in ladder if _predicted_colour(row) == colour]
+            if same_colour:
+                initial.append(same_colour[-1])
+        others = [row for row in ladder if not any(row is r for r in initial)]
+        if others:
+            preferred_others = [row for row in others if _row_key(row) in preferred]
+            initial.append(rng.choice(preferred_others or others))
+        for row in initial:
+            row[VERIFICATION_STEP_COLUMN] = VERIFICATION_STEP_INITIAL
+
+    return rows
+
+
+def acc_follow_up_requests(rows: list, measured: dict) -> list:
+    """Rows to test after a missed prediction, as FollowUpRequest tuples.
+
+    measured maps (Scenario, Test point) to the measured colour ("Green",
+    "Orange" or "Red"). A row of the selection scenarios misses when its
+    measured colour is worse than its OEM Prediction; it then requests the
+    next lower Green/Orange speed of its block (Red, Grey and missing cells
+    are skipped). A requested row asks for the next one only through its own
+    measured miss. No randomness, no I/O.
+    """
+    measured_colours = {
+        (str(s).strip(), str(t).strip()): str(colour).strip().lower()
+        for (s, t), colour in measured.items()
+    }
+    requests = []
+    for ladder in _ladders(rows).values():
+        for position, row in enumerate(ladder):
+            measured_colour = measured_colours.get(_row_key(row))
+            if measured_colour not in _COLOUR_RANK:
+                continue
+            if _COLOUR_RANK[measured_colour] >= _COLOUR_RANK[_predicted_colour(row)]:
+                continue
+            lower = [r for r in ladder[:position] if _vut_speed(r) < _vut_speed(row)]
+            if lower:
+                requests.append(FollowUpRequest(row=lower[-1], requested_by=row))
+    return requests
 
 
 def get_green_v_reduction_threshold(
@@ -382,6 +519,15 @@ def preprocess(
         )
         verification_rows.append(verification_row)
 
+    # A pinned selection carries its own step (copied from the input like
+    # any other key) and is never drawn again.
+    if not using_input_points:
+        assign_verification_steps(verification_rows)
+        for tp, verification_row in zip(selected_test_points, verification_rows):
+            tp.attributes[VERIFICATION_STEP_COLUMN] = verification_row[
+                VERIFICATION_STEP_COLUMN
+            ]
+
     # For the "CMRs straight" scenario,
     # randomly assign half of the rows to "front"
     # and the other half to "side" for the "Additional target" column
@@ -410,6 +556,7 @@ def preprocess(
         "Impact location",
         "TTC",
         "Additional target",
+        VERIFICATION_STEP_COLUMN,
         "OEM Prediction",
         # Before the v_reduction pair so "Value" stays the last field, with the
         # computed colour right after it.

@@ -460,7 +460,11 @@ def compute_star_rating(stage_df, input_parameters_df, four_star_capping):
         f"Average score across categories for star rating computation: {avg_score}"
     )
 
+    # Thresholds on the offset-adjusted scores used by the compensation search
+    star_thresholds = [80, 70, 60, 50, 40]
+
     compensation_errors = []
+    compensation_star_levels = []
     compensation_updates = []
 
     sd_to_ca_list = range(-5, 6)
@@ -484,12 +488,34 @@ def compute_star_rating(stage_df, input_parameters_df, four_star_capping):
                 f"current_error for SD to CA={sd_to_ca}, CA to CP={ca_to_cp}: {current_error}"
             )
             compensation_errors.append(current_error)
+            compensation_star_levels.append(
+                min(
+                    get_star_rating_for_score(s, star_thresholds)
+                    for s in (curr_sd_score, curr_ca_score, curr_cp_score)
+                )
+            )
             compensation_updates.append(compensation_info)
 
-    logger.debug(
-        f"Min error for star rating compensation: {compensation_errors[np.argmin(compensation_errors)]}"
+    # Overall Assessment 2.1.2: compensation is used only to reach a higher
+    # star level. Pick the transfer with the highest star level; among those,
+    # the most balanced one; remaining ties keep the first transfer in list
+    # order. If no transfer beats no compensation, apply none.
+    best_index = min(
+        range(len(compensation_updates)),
+        key=lambda i: (-compensation_star_levels[i], compensation_errors[i]),
     )
-    best_compensation = compensation_updates[np.argmin(compensation_errors)]
+    no_compensation = compensation_updates.index(
+        CompensationInfo(sd_to_ca=0, ca_to_cp=0)
+    )
+    if (
+        compensation_star_levels[best_index]
+        == compensation_star_levels[no_compensation]
+    ):
+        best_index = no_compensation
+    logger.debug(
+        f"Star level and error for star rating compensation: {compensation_star_levels[best_index]}, {compensation_errors[best_index]}"
+    )
+    best_compensation = compensation_updates[best_index]
     logger.info(f"Best compensation for star rating computation: {best_compensation}")
 
     # Compensate the scores based on the best compensation found
@@ -513,7 +539,6 @@ def compute_star_rating(stage_df, input_parameters_df, four_star_capping):
         f"Final compensated scores for star rating computation after removing offsets: SD={compensated_sd_score}, CA={compensated_ca_score}, CP={compensated_cp_score}, PC={pc_score}"
     )
 
-    star_thresholds = [80, 70, 60, 50, 40]
     post_crash_thresholds = star_thresholds
     crash_protection_thresholds = star_thresholds
 

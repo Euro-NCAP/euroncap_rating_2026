@@ -914,34 +914,28 @@ def load_data(dfs):
                                             body_region.set_bodyregion_score(
                                                 bodyregion_score
                                             )
+                                        # Side Impact 4.2.3: the far side pelvis /
+                                        # lumbar modifiers reduce the main load
+                                        # case score, which sits on the Head row.
+                                        # Robustness load cases take no modifiers
+                                        # (3.5.4).
                                         if (
-                                            current_load_case_name == "Robustness-AEMDB"
+                                            current_load_case_name
+                                            in ("Main-AEMDB", "Main-Pole")
                                             and body_region_name == "Head"
                                         ):
-                                            body_region.set_bodyregion_score(
-                                                farside_loadcase_score_dict.get(
-                                                    "Robustness-AEMDB", 0.0
+                                            pelvis = next(
+                                                (
+                                                    br
+                                                    for br in dummy.body_region_list
+                                                    if br.name == "Pelvis"
+                                                ),
+                                                None,
+                                            )
+                                            if pelvis is not None:
+                                                body_region.set_linked_measurements(
+                                                    pelvis.get_measurement_list()
                                                 )
-                                            )
-                                            body_region.set_measurement_list(
-                                                dummy.get_body_region(
-                                                    "Pelvis"
-                                                )._measurement
-                                            )
-                                        elif (
-                                            current_load_case_name == "Robustness-Pole"
-                                            and body_region_name == "Head"
-                                        ):
-                                            body_region.set_bodyregion_score(
-                                                farside_loadcase_score_dict.get(
-                                                    "Robustness-Pole", 0.0
-                                                )
-                                            )
-                                            body_region.set_measurement_list(
-                                                dummy.get_body_region(
-                                                    "Pelvis"
-                                                )._measurement
-                                            )
                                         body_region.set_max_score(max_score)
                                         body_region.set_inspection(inspection)
                                         body_region.compute_score()
